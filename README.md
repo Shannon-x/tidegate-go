@@ -9,6 +9,7 @@ SOCKS5 中间层，有主线和备线两个出口，按主线链路的拥塞程�
 | --- | --- |
 | `deploy/config.example.yaml` | 带完整注释的配置示例 |
 | `deploy/tidegate.service`、`deploy/tidegate@.service`、`deploy/install.sh` | systemd 单元（单实例和多实例模板）、安装脚本 |
+| `Dockerfile`、`deploy/docker/` | 容器镜像的构建文件、入口脚本和 compose 示例 |
 | `geodata/` | 随源码附带的 `geosite.dat`（来源和校验值见 `geodata/SOURCE.md`） |
 | `rules/` | 自己维护的规则清单 |
 | `cmd/`、`internal/` | 源码 |
@@ -26,6 +27,50 @@ sudo bash deploy/install.sh
 ```
 
 一台机器接了多条主线时，每条线装一个实例，见第 1 步末尾的“一台机器多条线”。
+
+### 用容器运行
+
+镜像由仓库里的工作流（`.github/workflows/image.yml`）构建，推到 `ghcr.io/shannon-x/tidegate-go`。
+amd64 和 arm64 分开构建、各有自己的标签，另外合并出两种架构通用的标签：
+
+| 标签 | 内容 |
+| --- | --- |
+| `0.3.1`、`latest` | 发布的版本，两种架构通用，docker 自动选本机的那个 |
+| `0.3.1-amd64`、`0.3.1-arm64` | 同一个版本的单架构镜像 |
+| `edge`、`edge-amd64`、`edge-arm64` | main 分支最新一次构建 |
+
+推送到 main 时发布 `edge`；源码里的版本号（`cmd/tidegate/main.go` 的 `version`）还没有对应的镜像时，同时发布这个版本和 `latest`。
+推送 `v0.3.1` 这样的标签也会发布对应的版本。拉取请求只构建和检查，不推送。
+
+```bash
+docker login ghcr.io          # 镜像没有设成公开时才需要，用有 read:packages 权限的令牌登录
+docker compose -f deploy/docker/compose.yaml up -d
+```
+
+第一次启动时，入口脚本往 `/etc/tidegate` 里放一份示例配置（观察模式）、规则清单和 `geosite.dat`，已有的文件不动。
+之后的配置步骤和下面“配置三步”一样，不同的只有这几处：
+
+- **必须用宿主机网络**（compose 示例里已经写了 `network_mode: host`）。出口要用宿主机上的隧道网卡、策略路由和防火墙规则，
+  上游进程也是连宿主机的 `127.0.0.1:1080`。
+- **`gid` 写数字。** 容器里没有宿主机的组名，用 `getent group tunnel1` 查出数字填进去。
+  宿主机防火墙按属组匹配时看的就是这个数字，容器里创建的套接字同样匹配得上。
+- **权限**：容器以 root 运行，但只保留 `NET_RAW`、`NET_ADMIN`、`SETGID` 三项能力，根文件系统只读。用不到的能力可以从 compose 文件里删掉。
+- **命令对照**：
+
+  | 直接安装 | 容器 |
+  | --- | --- |
+  | `tidegate check -c /etc/tidegate/config.yaml` | `docker compose -f deploy/docker/compose.yaml run --rm tidegate check -c /etc/tidegate/config.yaml` |
+  | `systemctl reload tidegate` | `docker kill -s HUP tidegate` |
+  | `journalctl -u tidegate -f` | `docker logs -f tidegate` |
+  | `tidegate fetch-geo -c /etc/tidegate/config.yaml` | `docker compose -f deploy/docker/compose.yaml run --rm tidegate fetch-geo -c /etc/tidegate/config.yaml` |
+
+- 一台机器多条线：每条线一个服务，各用各的配置文件和状态卷，`command` 写成 `["run", "-c", "/etc/tidegate/line2.yaml"]`。
+
+在本机构建某一种架构的镜像（编译阶段是交叉编译，不需要模拟器）：
+
+```bash
+docker buildx build --platform linux/arm64 -t tidegate:arm64 .
+```
 
 ## 配置三步
 
