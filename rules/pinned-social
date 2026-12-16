@@ -1,0 +1,40 @@
+# tidegate:curated
+# 社交媒体：固定走主线，不参与切换。
+# category-social-media-!cn 包含 X(Twitter)、Facebook、Instagram、Threads、LinkedIn、Bluesky、VK 等。
+geosite:category-social-media-!cn
+geosite:telegram
+geosite:tiktok
+geosite:discord
+geosite:whatsapp
+geosite:reddit
+geosite:line
+geosite:signal
+geosite:pinterest
+geosite:quora
+geosite:tumblr
+
+# Snapchat（上游没有单独的分类）
+snapchat.com
+snap.com
+sc-cdn.net
+snapkit.com
+sc-gw.com
+sc-prod.net
+
+# Telegram 客户端直连 IP、没有域名，只能按 IP 段识别。
+# 来源：https://core.telegram.org/resources/cidr.txt （部署前建议核对一次）
+# 配置了 geodata.geoip 的话，也可以把下面这些换成一行 geoip:telegram，随数据文件更新。
+ip:91.105.192.0/23
+ip:91.108.4.0/22
+ip:91.108.8.0/22
+ip:91.108.12.0/22
+ip:91.108.16.0/22
+ip:91.108.20.0/22
+ip:91.108.56.0/22
+ip:149.154.160.0/20
+ip:185.76.151.0/24
+ip:2001:67c:4e8::/48
+ip:2001:b28:f23c::/48
+ip:2001:b28:f23d::/48
+ip:2001:b28:f23f::/48
+ip:2a0a:f280::/32

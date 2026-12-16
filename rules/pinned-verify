@@ -1,0 +1,13 @@
+# tidegate:curated
+# 人机验证与支付：固定走主线。
+# 这些请求需要和它们保护的页面从同一个出口发出，否则验证容易失败。
+full:challenges.cloudflare.com
+hcaptcha.com
+arkoselabs.com
+arkose.com
+funcaptcha.com
+recaptcha.net
+
+# 支付
+geosite:stripe
+geosite:paypal

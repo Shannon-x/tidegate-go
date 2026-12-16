@@ -1,0 +1,251 @@
+# tidegate 配置示例
+# 复制为 /etc/tidegate/config.yaml 后按注释修改。标了【必改】的项需要按你的机器填写，
+# 其余都有合理的默认值，可以先不动。
+
+# SOCKS5 入口：上游程序把出站指向这里。只给本机用就保持 127.0.0.1。
+listen: 127.0.0.1:1080
+
+# 管理接口：查看状态、指标，人工干预。只监听本机。
+admin: 127.0.0.1:9090
+
+log_level: info          # debug / info / warn / error
+
+# 观察模式：照常探测、计算压力值并写日志，但所有流量仍然走主线，不做任何切换。
+# 建议上线头一两个高峰先开着它看数据、校准阈值，再改成 false。
+dry_run: true
+
+state_file: /var/lib/tidegate/state.json
+
+# 自己维护的规则清单所在目录（classes 里的 lists 引用这里的文件）。
+rules_dir: /etc/tidegate/rules
+
+# 分类用的数据库：v2fly 格式的 geosite.dat（域名）和 geoip.dat（IP 段）。
+# 规则里写 geosite:分类名、geoip:分类名 来引用。安装包自带一份 geosite.dat；
+# 也可以直接指向机器上已有的同格式文件，和别的程序用同一份数据。
+#   tidegate geo -c 配置文件              列出全部分类
+#   tidegate geo -c 配置文件 -find 域名   查某个域名在哪些分类里
+#   tidegate fetch-geo -c 配置文件        下载或更新（按发布方的 SHA-256 校验）
+geodata:
+  geosite: /etc/tidegate/geosite.dat
+  # geoip: /etc/tidegate/geoip.dat     # 用到 geoip: 规则时再打开，文件约 16 MB，用 fetch-geo 下载
+
+# ---------------------------------------------------------------- 出口
+# 一个出口怎样把连接送上对应的线路，有四种引流方式，按机器上现有的做法选，可以组合：
+#
+#   bind_interface: wg0      绑定网卡。隧道是一块独立网卡、没有别的策略路由时最简单。
+#   gid: tunnel1              按属组。机器上已经用 nft / iptables 按进程属组打标、再按标记走隧道时用它：
+#                            tidegate 以这个属组的身份创建该出口的套接字，防火墙对它和对上游进程一视同仁。
+#                            需要 CAP_SETGID（自带的 systemd 单元已经给了）。可以写组名或数字。
+#   fwmark: 0x101            打标。配合 ip rule fwmark 0x101 lookup <表>。
+#   local_addr: 10.60.0.25   绑定源地址。配合 ip rule from 10.60.0.25 lookup <表>，
+#                            或者配合按源地址放行、做 NAT 的防火墙规则。
+#
+# 四项都不写，就是本机默认路由。常见组合见 README 的“按现有的引流方式接入”。
+# 改完一定运行 tidegate check：它会实测两个出口，出口 IP 相同就说明主线流量没有真正走隧道。
+
+exits:
+  resi:                          # 主线出口【必改：按上面四种方式之一填写】
+    bind_interface: wg0
+    # gid: tunnel1
+    # fwmark: 0x101
+    # local_addr: 10.60.0.25
+    # 没有绑定网卡时，在这里写隧道网卡名：用它的收发计数来算带宽占用率（包含不经 tidegate 的流量）。
+    # stats_interface: wgt1
+    dns: ["1.1.1.1:53", "8.8.8.8:53"]   # 域名经这个出口自己解析，CDN 调度才会按主线所在地来
+    ipv6: false                  # 隧道没有 IPv6 就保持 false
+    connect_timeout: 6s
+  dc:                            # 备线出口：不写引流方式就是本机默认路由
+    # 机器有多个公网 IP，或者防火墙按源地址放行 / NAT 时，在这里指定源地址：
+    # local_addr: 10.90.0.1
+    dns: ["1.1.1.1:53", "8.8.8.8:53"]
+    ipv6: false
+
+residential: resi
+datacenter: dc
+
+# ---------------------------------------------------------------- 流量分类
+# 自上而下匹配，第一个命中的类生效；都没命中的归入最下面的 default。
+# 所以范围小、指向明确的类写在前面，范围大的写在后面（例如 YouTube 在 geosite:google 里也有，
+# 影音类排在前面，它就归影音类）。tidegate classify -c 配置文件 域名 可以查看结果。
+#
+# policy 的取值：
+#   pinned      永远走主线
+#   elastic     主线不挤时走主线，挤了按优先级依次卸载到备线
+#   datacenter  永远走备线
+#   reject      直接拒绝
+#
+# 弹性类用 priority 排先后，数字越大越重要（1 到 100，不写是 50）：
+#   拥塞时从 priority 最低的一档开始卸载，一档卸完才轮到上一档；最重要的一档最后才动。
+#   压力回落时顺序相反，最重要的最先回到主线。
+#   各档平分压力轴：下面四档就是 0–0.25、0.25–0.5、0.5–0.75、0.75–1。
+#   想自己定区间可以改写 shed: [起点, 终点]，写了就以它为准。
+# evict: false 表示这一类已经连上的连接不会因为拥塞被断开，只有新连接改走备线。
+#
+# rules 是直接写在这里的规则，lists 是 rules_dir 下的清单文件，语法相同：
+#   geosite:netflix        geosite.dat 里的分类；geosite:google@cn、@!cn 可以按属性筛选
+#   geoip:telegram         geoip.dat 里的分类（只对目标是 IP 的连接生效）
+#   example.com            域名及其子域名；另有 full: keyword: regexp: ip: 几种前缀
+#   exclude:…              从这一类里排除，后面可以跟上面任意一种
+
+classes:
+  # ---- 固定走主线 ----
+  - name: ai
+    policy: pinned
+    rules:
+      - geosite:category-ai-!cn        # OpenAI、Claude、Gemini、Grok、Perplexity、Copilot、Cursor 等
+      - exclude:geosite:huggingface    # 大文件下载，归到下面的下载类
+  - name: social
+    policy: pinned
+    lists: [pinned-social]             # X、Facebook、Instagram、TikTok、Telegram、WhatsApp、Discord 等
+  - name: verify
+    policy: pinned
+    lists: [pinned-verify]             # 人机验证、支付
+    rules:
+      - geosite:category-ip-geo-detect # IP 查询站
+      # - example-bank.com             # 其他要固定走主线的站点写在这里
+
+  # ---- 弹性：按优先级分档 ----
+  - name: bulk                         # 第一档，最先卸载：下载、系统更新、测速、网盘
+    policy: elastic
+    priority: 10
+    rules:
+      - geosite:category-game-platforms-download
+      - geosite:category-speedtest
+      - geosite:category-netdisk-!cn
+      - geosite:category-android-app-download
+      - geosite:apple-update
+      - geosite:huggingface
+      - windowsupdate.com
+      - update.microsoft.com
+      - delivery.mp.microsoft.com
+
+  - name: media                        # 第二档：视频、直播、音乐
+    policy: elastic
+    priority: 30
+    rules:
+      - geosite:youtube
+      - geosite:category-entertainment # Netflix、Disney+、Twitch、Spotify 等
+      - geosite:category-porn
+
+  - name: important                    # 最后一档，最后才动：工作、邮件、开发、金融、购物
+    policy: elastic
+    priority: 80
+    evict: false
+    rules:
+      - geosite:google                 # 搜索、Gmail、文档（YouTube 已经在上面归了影音）
+      - geosite:microsoft              # Outlook、Office、Teams、GitHub
+      - geosite:apple
+      - geosite:amazon
+      - geosite:category-dev
+      - geosite:category-finance
+      - geosite:category-cryptocurrency
+      - geosite:category-ecommerce
+      - geosite:category-scholar-!cn
+      - geosite:notion
+      - geosite:slack
+      - geosite:zoom
+      - geosite:atlassian
+      - geosite:protonmail
+
+# 其余所有流量：第三档。
+default:
+  name: general
+  policy: elastic
+  priority: 50
+
+# 主线链路被判定为断开时，固定类流量怎么办：
+#   hold      仍然走主线（连不上就是连不上），固定类不会从备线出去
+#   fallback  改走备线，保可用性
+pinned_when_down: hold
+
+# 目标是本机、内网、链路本地这类地址时怎么办：
+#   reject  拒绝（默认）。目标是域名时，解析出来是内网地址同样拒绝。
+#   allow   放行。只有确实要经它访问内网时才用。
+# tidegate 后面就是本机自己和主线那一侧的内网。不拦的话，任何一个用户都能经它访问
+# 这里的管理接口（127.0.0.1:9090）、机器上别的本地端口，或者主线路由器的后台。
+private_targets: reject
+
+# ---------------------------------------------------------------- 拥塞探测
+
+probe:
+  # 经主线出口做 TCP 建连探测的目标。选稳定、离主线近、不限速的地址，至少两个。
+  targets: ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"]
+  interval: 2s                   # 每轮探测间隔
+  timeout: 900ms                 # 单次探测超过这个时间算失败（丢包重传通常要 1 秒）
+  window: 15                     # 丢包率统计窗口（轮数），15 轮即 30 秒
+  smooth: 5                      # 延迟取最近 5 轮的中位数，过滤单次抖动
+  baseline_window: 6h            # 基线取这段时间内的最低延迟
+  baseline_ms: 0                 # 填一个固定的基线（毫秒）可以覆盖自动学习，0 为自动
+  down_after: 5                  # 连续多少轮全部失败判定为链路断开
+
+# ---------------------------------------------------------------- 控制参数
+
+control:
+  # 【建议填写】主线线路的实际可用带宽（Mbps），取上行和下行里较小的那个。
+  # 主线做中转出口时每个字节既占下行也占上行，所以上限是两者中小的一个。
+  # 填 0 则不使用“带宽占用率”信号，只看延迟和丢包。
+  capacity_mbps: 100
+
+  # 判定拥塞（任一满足，且持续 trip_after）：
+  rtt_enter_ms: 60               # 延迟比基线高出这么多毫秒
+  loss_enter: 0.08               # 探测丢包率
+  util_enter: 0.85               # 主线流量 / capacity_mbps
+  # 判定畅通（全部满足，且持续 clear_after）。两组阈值之间是滞回区间，不升也不降。
+  rtt_exit_ms: 25
+  loss_exit: 0.03
+  util_exit: 0.65
+
+  trip_after: 6s                 # 拥塞要连续这么久才动作，短暂抖动不理会
+  raise_step: 0.2                # 每次上调压力的步长（严重拥塞时翻倍）
+  raise_cooldown: 10s            # 两次上调之间至少间隔这么久，等上一步生效
+
+  clear_after: 60s               # 连续畅通这么久才开始回切
+  lower_step: 0.1                # 每次回切的步长，比上调小：卸载要快，回来要慢
+  lower_cooldown: 30s            # 两步回切之间的间隔
+
+  # 防抖：回切后 flap_window 内又拥塞，说明回切早了。撤销这一步，
+  # 并在 backoff_initial 时间内不再往下试探；每再发生一次等待时间翻倍，直到 backoff_max。
+  flap_window: 3m
+  backoff_initial: 2m
+  backoff_max: 30m
+  backoff_reset: 30m             # 压力回到 0 并稳定这么久后，等待时间恢复初始值
+
+  # 余量检查：拥塞时主线的实际流量被记为“当前容量上限”，在 ceiling_ttl 内，
+  # 回切前先估算会回来多少流量，加上现有流量超过上限的 ceiling_margin 倍就先不回切。
+  ceiling_ttl: 10m
+  ceiling_margin: 0.9
+
+# 驱逐：压力上调时，把仍在主线上、按新压力值该走备线的大流量连接断开，
+# 客户端重连后自动走备线。固定类流量永远不会被驱逐。
+evict:
+  enabled: true
+  min_rate_mbps: 1               # 只动速率不低于这个值的连接，聊天、网页这类小连接不受影响
+  min_age: 3s
+  max_per_step: 200
+
+# ---------------------------------------------------------------- 其他
+
+sniff:
+  # 目标是纯 IP 时自己取域名来分类：TCP 从首包里取 TLS SNI 或 HTTP Host，
+  # UDP 从 QUIC 握手包里取 SNI（QUIC v1、v2、draft-29；握手拆成几个包、次序打乱也能拼回来）。
+  enabled: true
+  # 最多等这么久。TCP 上只有“客户端不先说话”的连接会等满；UDP 上只有握手包缺了一半时会等满。
+  # 上游程序自己已经嗅探过一遍时，可以调到 100ms。
+  timeout: 300ms
+  ports: [80, 443, 8080, 8443]   # TCP 只在这些端口上嗅探；QUIC 不限端口
+
+udp:
+  enabled: true
+  idle_timeout: 2m
+  # 目标是纯 IP、端口 443、看起来是 QUIC、又取不到域名的 UDP（握手里没有 SNI、认不出的 QUIC 版本、
+  # 或者没见到握手的半路流量）：
+  #   reject  丢弃，客户端会自动回落到 TCP，而 TCP 可以嗅探 SNI，分类最准（推荐）
+  #   route   按 IP 规则和默认类处理
+  # 443 端口上不是 QUIC 的 UDP（STUN、DTLS、WireGuard 等）不受这一项影响，始终照常转发。
+  quic_without_domain: reject
+
+limits:
+  max_conns: 60000
+  handshake_timeout: 10s
+  half_close_timeout: 30s
+  dns_cache_ttl: 2m

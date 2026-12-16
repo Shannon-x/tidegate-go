@@ -1,0 +1,45 @@
+# 模板单元：一台机器上有多条主线线路时，每条线路跑一个实例。
+#   systemctl enable --now tidegate@line1      读取 /etc/tidegate/line1.yaml
+#   systemctl enable --now tidegate@line2     读取 /etc/tidegate/line2.yaml
+# 每个实例的配置里 listen、admin 的端口要各不相同，state_file 写成 /var/lib/tidegate-<实例名>/state.json。
+[Unit]
+Description=tidegate (%i)
+Documentation=file:///opt/tidegate/README.md
+After=network-online.target
+Wants=network-online.target
+# 如果隧道由 wg-quick 管理，取消下面两行的注释，让 tidegate 在隧道起来之后再启动：
+# After=wg-quick@wg0.service
+# Wants=wg-quick@wg0.service
+
+[Service]
+ExecStart=/usr/local/bin/tidegate run -c /etc/tidegate/%i.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+# 以临时的非特权用户运行，只保留引流要用的三项能力（用不到的可以删掉对应的一项）：
+#   CAP_NET_RAW    绑定到指定网卡（bind_interface）
+#   CAP_NET_ADMIN  给套接字打标（fwmark）
+#   CAP_SETGID     以指定属组创建套接字（gid）
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_SETGID
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SETGID
+StateDirectory=tidegate-%i
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
