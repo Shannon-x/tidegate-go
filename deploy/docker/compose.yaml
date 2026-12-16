@@ -1,0 +1,36 @@
+# 用容器运行 tidegate。
+#   docker compose -f deploy/docker/compose.yaml up -d
+# 第一次启动时，入口脚本会往 /etc/tidegate 里放一份示例配置（观察模式）、规则清单和 geosite.dat；
+# 已有的文件不会被改动。改好配置后：
+#   docker compose -f deploy/docker/compose.yaml run --rm tidegate check -c /etc/tidegate/config.yaml
+#   docker compose -f deploy/docker/compose.yaml restart
+name: tidegate
+
+services:
+  tidegate:
+    # 标签：0.3.1 这样的版本号、latest（最新的版本）、edge（main 分支最新一次构建）。
+    # 每个标签都同时有 amd64 和 arm64，docker 会自动选本机的；也可以直接指定 0.3.1-amd64、0.3.1-arm64。
+    image: ghcr.io/shannon-x/tidegate-go:latest
+    container_name: tidegate
+    restart: unless-stopped
+    # 必须用宿主机网络：出口要用宿主机上的隧道网卡、策略路由和防火墙规则，
+    # 上游进程也是连宿主机的 127.0.0.1:1080。
+    network_mode: host
+    # 以 root 运行，但只保留引流要用的三项能力（用不到的可以删掉对应的一行）。
+    cap_drop: [ALL]
+    cap_add:
+      - NET_RAW       # bind_interface：绑定到指定网卡
+      - NET_ADMIN     # fwmark：给套接字打标
+      - SETGID        # gid：以指定属组创建套接字
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    ulimits:
+      nofile: 1048576
+    volumes:
+      - /etc/tidegate:/etc/tidegate
+      - tidegate-state:/var/lib/tidegate
+    command: ["run", "-c", "/etc/tidegate/config.yaml"]
+
+volumes:
+  tidegate-state:

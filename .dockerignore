@@ -1,0 +1,5 @@
+.git
+.github
+dist
+testbed
+**/__pycache__

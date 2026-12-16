@@ -1,0 +1,194 @@
+# 构建容器镜像。amd64 和 arm64 各用一个作业单独构建、单独推送（标签带 -amd64 / -arm64），
+# 最后合并出一个两种架构通用的标签。
+#
+#   拉取请求              只构建和检查，不推送
+#   推送到 main           发布 edge；源码里的版本号还没有对应镜像时，同时发布这个版本和 latest
+#   推送 v0.3.1 这样的标签   发布 0.3.1 和 latest（标签必须和源码里的版本号一致）
+#   手动运行（main 分支）   同“推送到 main”；勾选 republish 时覆盖已有的版本标签
+#
+# 镜像推到 ghcr.io/<仓库所有者>/<仓库名>，用的是工作流自带的 GITHUB_TOKEN，不需要另外配置密钥。
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      republish:
+        description: 覆盖已经发布过的版本标签
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: 确定要发布的标签
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      version: ${{ steps.plan.outputs.version }}
+      names: ${{ steps.plan.outputs.names }}
+      latest: ${{ steps.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPUBLISH: ${{ inputs.republish }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version=$(sed -n 's/^var version = "\(.*\)"$/\1/p' cmd/tidegate/main.go)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::读不出源码里的版本号（cmd/tidegate/main.go 的 version）：'$version'"
+            exit 1
+          fi
+
+          names=""     # 要发布的标签名，空表示只构建不推送
+          latest=false # 是否同时把 latest 指向这个版本
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            :
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+              echo "::error::标签 $GITHUB_REF_NAME 和源码里的版本号 $version 不一致"
+              exit 1
+            fi
+            names="$version"
+            latest=true
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            names="edge"
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            if [[ "$REPUBLISH" == true ]] || ! docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then
+              names="edge $version"
+              latest=true
+            fi
+          fi
+
+          {
+            echo "image=$image"
+            echo "version=$version"
+            echo "names=$names"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "镜像 $image，版本 $version，发布标签：${names:-（不推送）}，latest：$latest" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: 用镜像的 Go 版本跑测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          go_image=$(sed -n 's/^ARG GO_IMAGE=//p' Dockerfile)
+          [[ "$go_image" == *@sha256:* ]] || { echo "::error::Dockerfile 里的 GO_IMAGE 没有写摘要：'$go_image'"; exit 1; }
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD":/src -w /src "$go_image" \
+            sh -c 'go version && go vet ./... && go test ./...'
+
+  build:
+    name: 构建 ${{ matrix.arch }}
+    needs: [plan, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ needs.plan.outputs.image }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      NAMES: ${{ needs.plan.outputs.names }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 构建 linux/${{ matrix.arch }} 镜像
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform "linux/$ARCH" \
+            --provenance=false --sbom=false \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "local/tidegate:$ARCH" --load .
+
+      - name: 检查镜像
+        run: |
+          set -euo pipefail
+          got=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "local/tidegate:$ARCH")
+          [[ "$got" == "linux/$ARCH" ]] || { echo "::error::镜像的平台是 $got"; exit 1; }
+
+          # 取出程序，看 ELF 头里的机器类型（62 是 x86-64，183 是 AArch64）
+          id=$(docker create --platform "linux/$ARCH" "local/tidegate:$ARCH")
+          docker cp "$id":/usr/local/bin/tidegate ./tidegate.bin
+          docker rm "$id" >/dev/null
+          machine=$(od -An -tu2 -j18 -N2 tidegate.bin | tr -d ' ')
+          case "$ARCH" in amd64) want=62 ;; arm64) want=183 ;; esac
+          [[ "$machine" == "$want" ]] || { echo "::error::程序的机器类型是 $machine，应为 $want"; exit 1; }
+
+          # amd64 的镜像可以在构建机上直接运行
+          if [[ "$ARCH" == amd64 ]]; then
+            [[ "$(docker run --rm local/tidegate:amd64 version)" == "tidegate $VERSION" ]]
+            docker run --rm local/tidegate:amd64 check -offline -c /etc/tidegate/config.yaml
+          fi
+
+      - name: 推送带架构后缀的标签
+        if: needs.plan.outputs.names != ''
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for name in $NAMES; do
+            docker tag "local/tidegate:$ARCH" "$IMAGE:$name-$ARCH"
+            docker push "$IMAGE:$name-$ARCH"
+          done
+
+  manifest:
+    name: 合并多架构标签
+    needs: [plan, build]
+    if: needs.plan.outputs.names != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      NAMES: ${{ needs.plan.outputs.names }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+      TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for name in $NAMES; do
+            tags=(-t "$IMAGE:$name")
+            if [[ "$name" != edge && "$LATEST" == true ]]; then
+              tags+=(-t "$IMAGE:latest")
+            fi
+            docker buildx imagetools create "${tags[@]}" "$IMAGE:$name-amd64" "$IMAGE:$name-arm64"
+            docker buildx imagetools inspect "$IMAGE:$name"
+            echo "已发布 $IMAGE:$name（amd64 + arm64）" >> "$GITHUB_STEP_SUMMARY"
+          done
