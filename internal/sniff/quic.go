@@ -350,3 +350,31 @@ func hkdfExpandLabel(secret []byte, label string, n int) []byte {
 	m.Write([]byte{1})
 	return m.Sum(nil)[:n]
 }
+
+// InitialDCID 返回客户端 Initial 包头里的目的连接 ID。不是认识的版本的 Initial 包时 ok 为 false。
+// 返回的切片指向 b 内部。
+func InitialDCID(b []byte) (dcid []byte, ok bool) {
+	if len(b) < 7 || b[0]&0xc0 != 0xc0 {
+		return nil, false
+	}
+	typ, known := quicInitialType(binary.BigEndian.Uint32(b[1:5]))
+	if !known || (b[0]>>4)&3 != typ {
+		return nil, false
+	}
+	dl := int(b[5])
+	if dl > 20 || len(b) < 6+dl {
+		return nil, false
+	}
+	return b[6 : 6+dl], true
+}
+
+// DCID 返回已经解开的那条连接的目的连接 ID；还没有成功解开过任何包时返回 nil。
+//
+// 只有一条连接最开头的那批 Initial 包能用包头里的连接 ID 解开：服务器应答之后，客户端
+// 改用服务器给的连接 ID，而密钥仍然由最初那个推出。所以“解得开”就意味着这是一条新连接的开头。
+func (q *QUIC) DCID() []byte {
+	if !q.opened {
+		return nil
+	}
+	return q.dcid[:q.dcidLen]
+}

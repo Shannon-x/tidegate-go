@@ -308,3 +308,193 @@ func TestExclude(t *testing.T) {
 		t.Errorf("Scan 的 include 结果不对：%v %v", incs, err)
 	}
 }
+
+func TestPortRuleParsing(t *testing.T) {
+	good := map[string]int{
+		"port:53":                1,
+		"port:3478-3479,5349":    2,
+		"tcp:25, 465 ,587":       3,
+		"udp:1-65535":            1,
+		"PORT:853":               1,
+		"protocol:stun":          1,
+		"protocol:TURN":          1,
+		"exclude:udp:443":        0, // 进排除集合，不算在本集合里
+		"exclude:protocol:stun":  0,
+		"exclude:port:8000-9000": 0,
+	}
+	for r, want := range good {
+		s := NewSet()
+		if err := s.AddRule(r); err != nil {
+			t.Errorf("AddRule(%q): %v", r, err)
+			continue
+		}
+		if got := s.Size(); got != want {
+			t.Errorf("AddRule(%q) 之后 Size() = %d，应为 %d", r, got, want)
+		}
+	}
+	for _, r := range []string{
+		"port:", "port:0", "port:65536", "port:80-", "port:-80", "port:90-80", "port:53,,54",
+		"port:http", "tcp:1e3", "udp:53/udp", "protocol:", "protocol:quic", "protocol:stun,dns",
+	} {
+		if err := NewSet().AddRule(r); err == nil {
+			t.Errorf("AddRule(%q) 应当报错", r)
+		}
+	}
+	// stun 写两遍只算一条。
+	s := NewSet()
+	_ = s.AddRule("protocol:stun")
+	_ = s.AddRule("protocol:turn")
+	if s.Size() != 1 {
+		t.Errorf("同一个协议重复写不应重复计数，得到 %d", s.Size())
+	}
+}
+
+func TestMatchService(t *testing.T) {
+	s := NewSet()
+	for _, r := range []string{"port:53", "tcp:25,465", "udp:3478-3479", "protocol:stun"} {
+		if err := s.AddRule(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		t    Target
+		want bool
+	}{
+		{Target{Port: 53, Net: TCP}, true},
+		{Target{Port: 53, Net: UDP}, true},
+		{Target{Port: 54, Net: UDP}, false},
+		{Target{Port: 25, Net: TCP}, true},
+		{Target{Port: 25, Net: UDP}, false},
+		{Target{Port: 465, Net: TCP}, true},
+		{Target{Port: 3478, Net: UDP}, true},
+		{Target{Port: 3479, Net: UDP}, true},
+		{Target{Port: 3480, Net: UDP}, false},
+		{Target{Port: 3478, Net: TCP}, false},
+		{Target{Port: 40000, Net: UDP, Proto: STUN}, true}, // 协议规则不看端口
+		{Target{Port: 40000, Net: UDP}, false},
+		{Target{}, false},
+		// 不知道是 TCP 还是 UDP（比如只问“53 端口归哪一类”）时，两种都算。
+		{Target{Port: 25}, true},
+		{Target{Port: 3478}, true},
+	}
+	for _, c := range cases {
+		if got := s.MatchService(c.t); got != c.want {
+			t.Errorf("MatchService(%+v) = %v，应为 %v", c.t, got, c.want)
+		}
+	}
+	if NewSet().MatchService(Target{Port: 53, Net: UDP, Proto: STUN}) {
+		t.Error("空集合不应命中任何端口或协议")
+	}
+}
+
+// 类与类之间只看先后：排在前面的类先命中，不管它是用域名、IP 还是端口命中的。
+func TestLookupTargetOrder(t *testing.T) {
+	cfg := &config.Config{
+		Exits: map[string]*config.Exit{"resi": {}, "dc": {}},
+		Classes: []*config.Class{
+			{Name: "blocked", Policy: "reject", Rules: []string{"tcp:25", "bad.example"}},
+			{Name: "ai", Policy: "pinned", Rules: []string{"openai.com", "91.108.4.0/22"}},
+			{Name: "signal", Policy: "pinned", Rules: []string{
+				"protocol:stun", "port:3478-3479", "port:53", "udp:5349",
+				"exclude:udp:53535", "exclude:full:stun.skip.example", "exclude:ip:192.0.2.0/24",
+			}},
+			{Name: "bulk", Policy: "elastic", Shed: []float64{0, 0.4}, Rules: []string{
+				"youtube.com", "udp:443", "port:50000-50010", "exclude:protocol:stun",
+			}},
+			{Name: "late", Policy: "datacenter", Rules: []string{"udp:53", "port:50005", "stun.skip.example"}},
+		},
+		Default: &config.Class{Name: "general", Policy: "elastic", Shed: []float64{0.4, 1}},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cf, err := Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr
+	cases := []struct {
+		name string
+		t    Target
+		want string
+	}{
+		{"域名规则", Target{Domain: "api.openai.com", Port: 443, Net: TCP}, "ai"},
+		{"域名规则先于后面的端口规则", Target{Domain: "api.openai.com", Port: 443, Net: UDP}, "ai"},
+		{"前面的端口规则先于后面的域名规则", Target{Domain: "api.openai.com", Port: 25, Net: TCP}, "blocked"},
+		{"tcp: 规则不管 UDP", Target{Domain: "api.openai.com", Port: 25, Net: UDP}, "ai"},
+		{"IP 规则先于后面的端口规则", Target{IP: ip("91.108.5.1"), Port: 53, Net: UDP}, "ai"},
+		{"DNS", Target{IP: ip("8.8.8.8"), Port: 53, Net: UDP}, "signal"},
+		{"DNS over TCP", Target{IP: ip("8.8.8.8"), Port: 53, Net: TCP}, "signal"},
+		{"后面的类写了同一个端口也轮不到", Target{IP: ip("1.1.1.1"), Port: 53, Net: UDP}, "signal"},
+		{"STUN 标准端口", Target{Domain: "stun.l.example.net", Port: 3478, Net: UDP}, "signal"},
+		{"STUN 非标准端口，靠协议识别", Target{IP: ip("203.0.113.9"), Port: 19302, Net: UDP, Proto: STUN}, "signal"},
+		{"同一端口没识别出协议", Target{IP: ip("203.0.113.9"), Port: 19302, Net: UDP}, "general"},
+		{"前面的域名规则先于后面的协议规则", Target{Domain: "x.bad.example", Port: 3478, Net: UDP, Proto: STUN}, "blocked"},
+		{"QUIC 落到 bulk 的端口规则", Target{Domain: "news.example.org", Port: 443, Net: UDP}, "bulk"},
+		{"udp: 规则不管 TCP", Target{Domain: "news.example.org", Port: 443, Net: TCP}, "general"},
+		{"域名规则先于同一类的端口规则，结果一样", Target{Domain: "www.youtube.com", Port: 443, Net: UDP}, "bulk"},
+		{"端口范围", Target{IP: ip("198.51.100.7"), Port: 50005, Net: TCP}, "bulk"},
+		{"范围之外", Target{IP: ip("198.51.100.7"), Port: 50011, Net: TCP}, "general"},
+		// exclude：按域名排除后不归 signal，哪怕端口和协议都对得上；后面有类接住就归后面的类。
+		{"按域名排除", Target{Domain: "stun.skip.example", Port: 3478, Net: UDP, Proto: STUN}, "late"},
+		{"按 IP 排除", Target{IP: ip("192.0.2.5"), Port: 53, Net: UDP}, "late"},
+		{"按 IP 排除后没有类接住", Target{IP: ip("192.0.2.5"), Port: 3478, Net: UDP}, "general"},
+		{"按端口排除", Target{IP: ip("203.0.113.9"), Port: 53535, Net: UDP, Proto: STUN}, "general"},
+		// bulk 写了 exclude:protocol:stun：STUN 报文即使目标端口是 443 也不归 bulk。前面的
+		// signal 已经接住了它；这里用被 signal 排除的地址来看 bulk 的排除是否生效。
+		{"按协议排除", Target{IP: ip("192.0.2.5"), Port: 443, Net: UDP, Proto: STUN}, "general"},
+		{"同一地址不是 STUN 时归 bulk", Target{IP: ip("192.0.2.5"), Port: 443, Net: UDP}, "bulk"},
+		{"什么都没命中", Target{Domain: "news.example.org", Port: 8443, Net: TCP}, "general"},
+	}
+	for _, c := range cases {
+		cl, _ := cf.LookupTarget(c.t)
+		if cl.Name != c.want {
+			t.Errorf("%s：%+v 归到 %s，应为 %s", c.name, c.t, cl.Name, c.want)
+		}
+	}
+	// 不带端口和协议的旧接口结果不变。
+	if cl, _ := cf.Lookup("api.openai.com", netip.Addr{}); cl.Name != "ai" {
+		t.Errorf("Lookup 应当只按域名和 IP 分类，得到 %s", cl.Name)
+	}
+	if cl, _ := cf.Lookup("", ip("8.8.8.8")); cl.Name != "general" {
+		t.Errorf("不给端口时端口规则不应命中，得到 %s", cl.Name)
+	}
+}
+
+func TestPortRulesInListFiles(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "signal", CuratedMarker+"\n# 探测出口地址用的协议\nprotocol:stun\nport:3478-3479,5349\nudp:53 # 行尾注释\nexclude:tcp:5349\n")
+	cfg := &config.Config{
+		RulesDir: dir,
+		Exits:    map[string]*config.Exit{"resi": {}, "dc": {}},
+		Classes:  []*config.Class{{Name: "signal", Policy: "pinned", Lists: []string{"signal"}}},
+	}
+	cfg.ApplyDefaults()
+	cf, err := Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for tg, want := range map[Target]string{
+		{Port: 3478, Net: UDP}:               "signal",
+		{Port: 5349, Net: UDP}:               "signal",
+		{Port: 5349, Net: TCP}:               "general",
+		{Port: 53, Net: UDP}:                 "signal",
+		{Port: 53, Net: TCP}:                 "general",
+		{Port: 9, Net: UDP, Proto: STUN}:     "signal",
+		{Port: 5349, Net: TCP, Proto: STUN}:  "general",
+		{Domain: "example.org", Port: 12345}: "general",
+	} {
+		if cl, _ := cf.LookupTarget(tg); cl.Name != want {
+			t.Errorf("%+v 归到 %s，应为 %s", tg, cl.Name, want)
+		}
+	}
+	// fetch-rules 检查文件时也要认得这几种规则。
+	incs, n, err := Scan([]byte("port:53\ntcp:25,465\nudp:3478-3479\nprotocol:stun\nexclude:udp:443\ninclude:other\n"))
+	if err != nil || n != 5 || len(incs) != 1 {
+		t.Errorf("Scan：includes=%v count=%d err=%v", incs, n, err)
+	}
+	if _, _, err := Scan([]byte("example.com\nport:99999\n")); err == nil {
+		t.Error("Scan 应当指出写错的端口")
+	}
+}

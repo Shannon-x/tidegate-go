@@ -2,7 +2,9 @@ package exit
 
 import (
 	"errors"
+	"net"
 	"net/netip"
+	"sync/atomic"
 )
 
 // ErrForbidden 表示目标地址属于不允许用户访问的范围（本机、内网等）。
@@ -38,5 +40,42 @@ func IsSpecial(a netip.Addr) bool {
 	return false
 }
 
+// local 是本机各网卡上配置的地址。本机的公网地址不在 special 里，但经它同样能访问到
+// 本机上监听的服务（包括 tidegate 自己的入口），所以一并拦下。
+var local atomic.Pointer[map[netip.Addr]struct{}]
+
+// RefreshLocal 重新读取本机网卡上的地址。启动时和网卡、地址有变化时调用。
+func RefreshLocal() error {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return err
+	}
+	m := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ad, ok := netip.AddrFromSlice(ip); ok {
+			m[ad.Unmap().WithZone("")] = struct{}{}
+		}
+	}
+	local.Store(&m)
+	return nil
+}
+
+// IsLocal 报告地址是不是配置在本机某块网卡上。还没有调用过 RefreshLocal 时总是返回 false。
+func IsLocal(a netip.Addr) bool {
+	m := local.Load()
+	if m == nil {
+		return false
+	}
+	_, ok := (*m)[a.Unmap().WithZone("")]
+	return ok
+}
+
 // Allowed 报告转发的流量能否经该出口发往这个地址。
-func (e *Exit) Allowed(a netip.Addr) bool { return !e.Guard || !IsSpecial(a) }
+func (e *Exit) Allowed(a netip.Addr) bool { return !e.Guard || (!IsSpecial(a) && !IsLocal(a)) }

@@ -134,14 +134,14 @@ func (e *Exit) dialRaw(ctx context.Context, sotype int, raddr netip.AddrPort, ti
 		syscall.Close(fd)
 		return nil, err
 	}
-	if e.localAddr.IsValid() && ra.Is4() { // local_addr 只对 IPv4 生效
+	if src := e.sourceFor(ra); src.IsValid() {
 		if sotype == syscall.SOCK_STREAM {
 			syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, ipBindAddressNoPort, 1)
 		}
-		la, _ := sockaddr(e.localAddr, 0)
+		la, _ := sockaddr(src, 0)
 		if err := syscall.Bind(fd, la); err != nil {
 			syscall.Close(fd)
-			return nil, fmt.Errorf("绑定源地址 %s 失败：%w", e.localAddr, err)
+			return nil, fmt.Errorf("绑定源地址 %s 失败：%w", src, err)
 		}
 	}
 
@@ -244,17 +244,20 @@ func (e *Exit) waitConnect(ctx context.Context, f *os.File, timeout time.Duratio
 func (e *Exit) listenUDPRaw() (*net.UDPConn, error) {
 	family := syscall.AF_INET
 	var la syscall.Sockaddr = &syscall.SockaddrInet4{}
+	bound := true
 	switch {
 	case e.localAddr.IsValid():
 		la, family = sockaddr(e.localAddr, 0)
+	case e.localAddr6.IsValid():
+		la, family = sockaddr(e.localAddr6, 0)
 	case e.ipv6:
-		family, la = syscall.AF_INET6, &syscall.SockaddrInet6{}
+		family, la, bound = syscall.AF_INET6, &syscall.SockaddrInet6{}, false
 	}
 	fd, err := e.socket(family, syscall.SOCK_DGRAM)
 	if err != nil {
 		return nil, err
 	}
-	if family == syscall.AF_INET6 && !e.localAddr.IsValid() {
+	if family == syscall.AF_INET6 && !bound {
 		// 双栈：同一个套接字既能发 IPv6 也能发 IPv4。
 		syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 0)
 	}

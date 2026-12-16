@@ -7,6 +7,9 @@ listen: 127.0.0.1:1080
 
 # 管理接口：查看状态、指标，人工干预。只监听本机。
 admin: 127.0.0.1:9090
+# 访问令牌（至少 16 个字符）。写了之后每个请求都要带 Authorization: Bearer <令牌>。
+# 这台机器上有别的用户或别的程序能连到回环地址时建议写上；admin 不是回环地址时必须写。
+# admin_token: "换成一串随机字符，例如 openssl rand -hex 24 的输出"
 
 log_level: info          # debug / info / warn / error
 
@@ -41,7 +44,24 @@ geodata:
 #                            或者配合按源地址放行、做 NAT 的防火墙规则。
 #
 # 四项都不写，就是本机默认路由。常见组合见 README 的“按现有的引流方式接入”。
-# 改完一定运行 tidegate check：它会实测两个出口，出口 IP 相同就说明主线流量没有真正走隧道。
+#
+# 后三种方式靠本机的策略路由把流量送进隧道。哪天那条路由不在了（隧道被关掉、路由表被清空、
+# ip rule 被删），流量会按默认路由从备线出去。所以用后三种方式时，主线出口要再写一项：
+#
+#   expect_interface: wgt1   这个出口的流量应当从哪块网卡出去。每次发起连接之前先问内核
+#                            “这个包会从哪块网卡走”，不是这块网卡就不连，一个包也不发；
+#                            路由有变化时立刻重新核对，去向不对就断开这个出口上已有的连接。
+#   route_mark: 0x101        只在按属组引流（gid）时需要：防火墙给这个属组打的标记。
+#                            核对去向时用它模拟打标之后的那次选路。
+#
+# 按属组引流时，建议把 fwmark 也写上（和防火墙打的标记同一个值）：套接字自己带着标记，
+# 防火墙的打标规则哪天没装上，流量照样进隧道。这时 route_mark 可以不写。
+#
+# IPv6：local_addr 只管 IPv4。只按源地址引流的出口要打开 ipv6，就必须同时写 local_addr6，
+# 否则 IPv6 连接没有任何引流设置，会从默认路由出去；这样的配置启动时直接报错。
+#
+# 改完一定运行 tidegate check：它会列出每个出口的去向，并实测两个出口，
+# 出口 IP 相同就说明主线流量没有真正走隧道。
 
 exits:
   resi:                          # 主线出口【必改：按上面四种方式之一填写】
@@ -49,6 +69,10 @@ exits:
     # gid: tunnel1
     # fwmark: 0x101
     # local_addr: 10.60.0.25
+    # local_addr6: "fd00:60::25"
+    # 没有绑定网卡时【必改】：写上隧道网卡名，流量不从它出去就拒绝。
+    # expect_interface: wgt1
+    # route_mark: 0x101
     # 没有绑定网卡时，在这里写隧道网卡名：用它的收发计数来算带宽占用率（包含不经 tidegate 的流量）。
     # stats_interface: wgt1
     dns: ["1.1.1.1:53", "8.8.8.8:53"]   # 域名经这个出口自己解析，CDN 调度才会按主线所在地来
@@ -85,10 +109,36 @@ datacenter: dc
 #   geosite:netflix        geosite.dat 里的分类；geosite:google@cn、@!cn 可以按属性筛选
 #   geoip:telegram         geoip.dat 里的分类（只对目标是 IP 的连接生效）
 #   example.com            域名及其子域名；另有 full: keyword: regexp: ip: 几种前缀
+#   port:53                目标端口，TCP 和 UDP 都算；可以写范围和多项：port:3478-3479,5349
+#   tcp:25  udp:443        只算 TCP 或只算 UDP 的目标端口
+#   protocol:stun          按内容识别出的协议。目前只有 stun（STUN / TURN），不管它用哪个端口
 #   exclude:…              从这一类里排除，后面可以跟上面任意一种
+#
+# 一个类里的规则是“或”的关系，命中任何一条就归这个类。类与类之间只看先后：
+# 写在前面的类先命中，不管它是靠域名、IP 还是端口命中的。
 
 classes:
+  # ---- 拒绝 ----
+  # 目标是本机网卡上的地址时本来就会拒绝（见下面的 private_targets）。本机的公网 IP 不在网卡上
+  # （云主机的弹性 IP、上一级路由器做的端口映射）时，程序看不出它是本机，在这里写上：
+  # - name: self
+  #   policy: reject
+  #   rules: ["ip:203.0.113.7"]
+
   # ---- 固定走主线 ----
+  # 按协议和端口固定的一类，放在最前面：它们的目标五花八门，不能指望靠域名归类。
+  #   STUN / TURN：网页用它问服务器“你看到我的地址是什么”（WebRTC）。它从哪个出口出去，
+  #   对方看到的就是哪个出口的地址，应当和其他固定类一致。语音、视频通话的数据和它在同一条流里，
+  #   会跟着一起走主线。
+  #   DNS：客户端自己发出的查询（包括 DoT、DoH）。解析服务器按它看到的来源地址决定把你调度到哪里，
+  #   应当和固定类的连接从同一个出口出去。
+  - name: signal
+    policy: pinned
+    rules:
+      - protocol:stun
+      - port:3478-3479,5349            # STUN / TURN 的标准端口（TCP 上的认不出内容，靠端口）
+      - port:53,853                    # DNS、DoT、DoQ
+      - geosite:category-doh           # DoH 服务器
   - name: ai
     policy: pinned
     rules:
@@ -103,6 +153,18 @@ classes:
     rules:
       - geosite:category-ip-geo-detect # IP 查询站
       # - example-bank.com             # 其他要固定走主线的站点写在这里
+  # 换了出口地址会出问题的站点：账号登录（地址变了可能要求重新验证），以及按地区提供内容的流媒体
+  # （两个出口不在同一个地区时）。流媒体占带宽，只把确实需要的写进来。
+  - name: region
+    policy: pinned
+    rules:
+      - full:accounts.google.com       # 谷歌账号登录；其余谷歌服务仍在下面的 important 一档
+      - full:accounts.youtube.com
+      - full:myaccount.google.com
+      - geosite:dazn
+      - geosite:hulu
+      # - geosite:netflix              # 按需添加。上面这些原本也在影音一档的 category-entertainment 里，
+      #                                # 写在这里就先归这一类
 
   # ---- 弹性：按优先级分档 ----
   - name: bulk                         # 第一档，最先卸载：下载、系统更新、测速、网盘
@@ -160,6 +222,7 @@ pinned_when_down: hold
 
 # 目标是本机、内网、链路本地这类地址时怎么办：
 #   reject  拒绝（默认）。目标是域名时，解析出来是内网地址同样拒绝。
+#           本机网卡上配着的地址（包括公网 IP）也算在内。
 #   allow   放行。只有确实要经它访问内网时才用。
 # tidegate 后面就是本机自己和主线那一侧的内网。不拦的话，任何一个用户都能经它访问
 # 这里的管理接口（127.0.0.1:9090）、机器上别的本地端口，或者主线路由器的后台。
@@ -243,6 +306,10 @@ udp:
   #   route   按 IP 规则和默认类处理
   # 443 端口上不是 QUIC 的 UDP（STUN、DTLS、WireGuard 等）不受这一项影响，始终照常转发。
   quic_without_domain: reject
+  # 一条 UDP 流的去向定下来之后，后续的数据报默认沿用。两种情况会重新判断，不需要配置：
+  #   · 已经走备线的流上出现了 STUN 请求，或者一条新的 QUIC 连接的握手包（浏览器会在同一个端口上
+  #     连别的站点）：按它重新分类，该走主线的话整条流改到主线。已经在主线上的流不会被改到备线。
+  #   · 被丢弃的流每 5 秒重新判断一次，不会因为一次丢弃就一直不通。
 
 limits:
   max_conns: 60000

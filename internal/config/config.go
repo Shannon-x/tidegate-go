@@ -36,12 +36,15 @@ func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(),
 func (d Duration) D() time.Duration { return time.Duration(d) }
 
 type Config struct {
-	Listen    string `yaml:"listen"`
-	Admin     string `yaml:"admin"`
-	LogLevel  string `yaml:"log_level"`
-	DryRun    bool   `yaml:"dry_run"`
-	RulesDir  string `yaml:"rules_dir"`
-	StateFile string `yaml:"state_file"`
+	Listen string `yaml:"listen"`
+	Admin  string `yaml:"admin"`
+	// 管理接口的访问令牌。写了之后每个请求都要带 Authorization: Bearer <令牌>。
+	// 管理接口没有监听在回环地址时必须填写。
+	AdminToken string `yaml:"admin_token"`
+	LogLevel   string `yaml:"log_level"`
+	DryRun     bool   `yaml:"dry_run"`
+	RulesDir   string `yaml:"rules_dir"`
+	StateFile  string `yaml:"state_file"`
 	// geosite.dat / geoip.dat 的路径，规则里写了 geosite: 或 geoip: 时需要。
 	GeoData GeoData `yaml:"geodata"`
 
@@ -82,12 +85,22 @@ type GeoData struct {
 //	gid             以指定属组创建套接字，配合按属组打标的防火墙规则（nft meta skgid、iptables owner）
 //
 // 四项都不写时，连接按本机默认路由走。
+//
+// 后三种方式靠本机的策略路由生效：对应的路由不在了，流量会按默认路由从别的网卡出去。
+// 写上 expect_interface 之后，每次发起连接前先向内核核对去向，不是这块网卡就不连。
 type Exit struct {
 	BindInterface string `yaml:"bind_interface"`
-	LocalAddr     string `yaml:"local_addr"`
-	FwMark        uint32 `yaml:"fwmark"`
+	// IPv4 源地址；IPv6 的源地址另写 local_addr6。
+	LocalAddr  string `yaml:"local_addr"`
+	LocalAddr6 string `yaml:"local_addr6"`
+	FwMark     uint32 `yaml:"fwmark"`
 	// 属组名或数字 gid。
 	GID string `yaml:"gid"`
+	// 这个出口的流量应当从哪块网卡出去。按当前的路由规则不是它时，拒绝发起连接。
+	ExpectInterface string `yaml:"expect_interface"`
+	// 防火墙给这个出口的流量打的标记（按属组引流时，nft / iptables 规则里 mark set 的那个值）。
+	// 只用于核对去向：模拟打标之后的那一次选路。
+	RouteMark uint32 `yaml:"route_mark"`
 	// 统计这条线路流量用的网卡；不写时用 bind_interface。按 fwmark、源地址或属组引流时
 	// 没有绑定网卡，在这里写上隧道网卡名，才能按网卡计数器算占用率。
 	StatsInterface string   `yaml:"stats_interface"`
@@ -385,9 +398,16 @@ func (c *Config) Validate() error {
 		bad("listen %q 不是合法的 host:port", c.Listen)
 	}
 	if c.Admin != "" {
-		if _, _, err := net.SplitHostPort(c.Admin); err != nil {
+		host, _, err := net.SplitHostPort(c.Admin)
+		if err != nil {
 			bad("admin %q 不是合法的 host:port", c.Admin)
+		} else if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && c.AdminToken == "" {
+			// 管理接口能改压力值、重载规则，还能看到每条连接的目标。
+			bad("admin %q 没有监听在回环地址：必须设置 admin_token", c.Admin)
 		}
+	}
+	if t := c.AdminToken; t != "" && (len(t) < 16 || strings.ContainsAny(t, " \t\r\n")) {
+		bad("admin_token 至少 16 个字符，且不能包含空白")
 	}
 	if (c.Username == "") != (c.Password == "") {
 		bad("username 和 password 必须同时填写或同时留空")
@@ -406,10 +426,39 @@ func (c *Config) Validate() error {
 			bad("出口 %q 为空", name)
 			continue
 		}
-		if e.LocalAddr != "" && net.ParseIP(e.LocalAddr) == nil {
-			bad("出口 %q 的 local_addr %q 不是合法 IP", name, e.LocalAddr)
+		if e.LocalAddr != "" {
+			if ip := net.ParseIP(e.LocalAddr); ip == nil || ip.To4() == nil {
+				bad("出口 %q 的 local_addr %q 需要是一个 IPv4 地址（IPv6 的源地址写在 local_addr6）", name, e.LocalAddr)
+			}
 		}
-		for _, ifn := range []string{e.BindInterface, e.StatsInterface} {
+		if e.LocalAddr6 != "" {
+			if ip := net.ParseIP(e.LocalAddr6); ip == nil || ip.To4() != nil {
+				bad("出口 %q 的 local_addr6 %q 需要是一个 IPv6 地址", name, e.LocalAddr6)
+			}
+			if !e.IPv6 {
+				bad("出口 %q 写了 local_addr6 但没有打开 ipv6", name)
+			}
+		}
+		// 只靠源地址引流时，哪个地址族没有源地址，哪个地址族的连接就没有任何引流设置，
+		// 会按本机默认路由从别的线路出去。这种配置直接拒绝。
+		if e.BindInterface == "" && e.FwMark == 0 && e.GID == "" {
+			if e.LocalAddr != "" && e.LocalAddr6 == "" && e.IPv6 {
+				bad("出口 %q 只按源地址引流，local_addr 只管 IPv4：打开 ipv6 之后 IPv6 连接没有任何引流设置，会按本机默认路由出去。请把 ipv6 关掉，或者写上 local_addr6", name)
+			}
+			if e.LocalAddr6 != "" && e.LocalAddr == "" {
+				bad("出口 %q 只按源地址引流，却只写了 local_addr6：IPv4 连接没有任何引流设置，会按本机默认路由出去。请写上 local_addr", name)
+			}
+		}
+		if e.RouteMark != 0 && e.ExpectInterface == "" {
+			bad("出口 %q 的 route_mark 只在写了 expect_interface 时有意义", name)
+		}
+		if e.ExpectInterface != "" && e.GID != "" && e.RouteMark == 0 && e.FwMark == 0 && e.BindInterface == "" {
+			bad("出口 %q 按属组引流：核对去向需要知道防火墙给这个属组打的标记，请写上 route_mark", name)
+		}
+		if e.ExpectInterface != "" && e.BindInterface != "" && e.ExpectInterface != e.BindInterface {
+			bad("出口 %q 的 expect_interface 和 bind_interface 不是同一块网卡", name)
+		}
+		for _, ifn := range []string{e.BindInterface, e.StatsInterface, e.ExpectInterface} {
 			// 内核的网卡名最长 15 个字节；这个名字还会拼进 /sys 路径。
 			if len(ifn) > 15 || strings.ContainsAny(ifn, "/ \t") || ifn == "." || ifn == ".." {
 				bad("出口 %q 的网卡名 %q 不合法", name, ifn)

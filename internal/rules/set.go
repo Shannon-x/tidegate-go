@@ -11,6 +11,10 @@
 //	ip:91.108.4.0/22       IP 段（也可以直接写 CIDR 或单个 IP）
 //	geosite:netflix        geosite.dat 里的一个分类；可以带属性筛选，如 geosite:google@cn、geosite:google@!cn
 //	geoip:telegram         geoip.dat 里的一个分类（只对目标是 IP 的连接生效）
+//	port:53                目标端口，TCP 和 UDP 都算；可以写范围和逗号分隔的多项，如 port:3478-3479,5349
+//	tcp:25                 只算 TCP 的目标端口，写法同上
+//	udp:443                只算 UDP 的目标端口，写法同上
+//	protocol:stun          按首个数据报识别出的协议。目前只有 stun（STUN / TURN，WebRTC 用它探测出口地址），只对 UDP 生效
 //	exclude:example.com    从这一类里排除（后面可以跟上面任意一种规则，包括 include:、geosite:、geoip:）
 //	# 注释
 //
@@ -23,11 +27,13 @@ package rules
 import (
 	"bufio"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"regexp/syntax"
+	"strconv"
 	"strings"
 )
 
@@ -47,6 +53,110 @@ type Set struct {
 	v6     map[netip.Prefix]struct{}
 	v4bits []int
 	v6bits []int
+	// 端口规则和协议规则。条数很少，顺序扫描。
+	ports  []portRule
+	protos Proto
+}
+
+// Network 是传输层协议。
+type Network uint8
+
+const (
+	TCP Network = 1 << iota
+	UDP
+)
+
+func (n Network) String() string {
+	switch n {
+	case TCP:
+		return "tcp"
+	case UDP:
+		return "udp"
+	default:
+		return ""
+	}
+}
+
+// Proto 是从流量内容里识别出的应用层协议（位掩码）。
+type Proto uint8
+
+const (
+	// STUN 包括 TURN：两者的报文格式相同。
+	STUN Proto = 1 << iota
+)
+
+// ParseProto 解析 protocol: 规则里的协议名。
+func ParseProto(s string) (Proto, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "stun", "turn":
+		return STUN, true
+	}
+	return 0, false
+}
+
+func (p Proto) String() string {
+	if p&STUN != 0 {
+		return "stun"
+	}
+	return ""
+}
+
+type portRule struct {
+	lo, hi uint16
+	nets   Network // 适用的传输层协议，TCP|UDP 表示都算
+}
+
+// Target 是待分类的一个目标。Domain 需要已经规范化；没有的项留零值。
+type Target struct {
+	Domain string
+	IP     netip.Addr
+	Port   uint16
+	Net    Network
+	Proto  Proto
+}
+
+// MatchService 判断目标是否命中端口规则或协议规则。
+func (s *Set) MatchService(t Target) bool {
+	if s.protos&t.Proto != 0 {
+		return true
+	}
+	if t.Port == 0 {
+		return false
+	}
+	for _, r := range s.ports {
+		if t.Port >= r.lo && t.Port <= r.hi && (t.Net == 0 || r.nets&t.Net != 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// excludes 判断目标是否被这一类的 exclude: 规则排除。
+func (s *Set) excludes(t Target) bool {
+	ex := s.exclude
+	if ex == nil {
+		return false
+	}
+	return ex.MatchService(t) || (t.Domain != "" && ex.MatchDomain(t.Domain)) || ex.MatchIP(t.IP)
+}
+
+// parsePorts 解析 "53"、"3478-3479"、"53,853,3478-3479" 这样的端口写法。
+func parsePorts(val string, nets Network) ([]portRule, error) {
+	var out []portRule
+	for _, part := range strings.Split(val, ",") {
+		part = strings.TrimSpace(part)
+		lo, hi, isRange := strings.Cut(part, "-")
+		if !isRange {
+			hi = lo
+		}
+		a, err1 := strconv.ParseUint(strings.TrimSpace(lo), 10, 16)
+		b, err2 := strconv.ParseUint(strings.TrimSpace(hi), 10, 16)
+		if err1 != nil || err2 != nil || a == 0 || a > b {
+			return nil, fmt.Errorf("端口 %q 无法解析（写成 53、3478-3479 或 53,853 这样）", part)
+		}
+		out = append(out, portRule{uint16(a), uint16(b), nets})
+	}
+	return out, nil
 }
 
 type keywordRule struct {
@@ -105,7 +215,8 @@ func NewSet() *Set {
 
 // Size 返回规则条数，用于日志和自检。
 func (s *Set) Size() int {
-	return len(s.full) + len(s.suffix) + len(s.keywords) + len(s.regexps) + len(s.v4) + len(s.v6)
+	return len(s.full) + len(s.suffix) + len(s.keywords) + len(s.regexps) + len(s.v4) + len(s.v6) +
+		len(s.ports) + bits.OnesCount8(uint8(s.protos))
 }
 
 // NormalizeDomain 转小写并去掉末尾的点。
@@ -241,7 +352,7 @@ func (s *Set) AddRuleGroup(rule string, group uint16) error {
 	kind, val := "domain", rule
 	if i := strings.IndexByte(rule, ':'); i > 0 {
 		switch k := strings.ToLower(rule[:i]); k {
-		case "domain", "full", "keyword", "regexp", "ip":
+		case "domain", "full", "keyword", "regexp", "ip", "port", "tcp", "udp", "protocol":
 			kind, val = k, rule[i+1:]
 		}
 	}
@@ -278,6 +389,24 @@ func (s *Set) AddRuleGroup(rule string, group uint16) error {
 		} else {
 			return fmt.Errorf("IP 规则 %q 无法解析", val)
 		}
+	case "port", "tcp", "udp":
+		nets := TCP | UDP
+		if kind == "tcp" {
+			nets = TCP
+		} else if kind == "udp" {
+			nets = UDP
+		}
+		pr, err := parsePorts(val, nets)
+		if err != nil {
+			return fmt.Errorf("规则 %q：%w", rule, err)
+		}
+		s.ports = append(s.ports, pr...)
+	case "protocol":
+		p, ok := ParseProto(val)
+		if !ok {
+			return fmt.Errorf("规则 %q：不认识的协议 %q（目前只支持 stun）", rule, val)
+		}
+		s.protos |= p
 	}
 	return nil
 }
