@@ -109,8 +109,8 @@ func serve(args []string) {
 		}()
 	}
 
-	// UDP 回显：返回 "来源IP|负载"。443 端口那个用来接 QUIC 握手包。
-	for _, port := range []string{":4000", ":443"} {
+	// UDP 回显：返回 "来源IP|负载"。443 端口那个用来接 QUIC 握手包，3478 是 STUN 的标准端口。
+	for _, port := range []string{":4000", ":443", ":3478"} {
 		upc, err := net.ListenPacket("udp", *web+port)
 		must(err)
 		go func() {

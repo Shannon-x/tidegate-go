@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -28,21 +29,64 @@ type ClassifyResult struct {
 	ShedAt float64 `json:"shed_at"`
 }
 
-// Explain 返回目标在当前压力值下的分类和出口。
-func (s *Server) Explain(host string) ClassifyResult {
-	return ExplainWith(s.cls.Load(), host, s.Pressure(), s.resi.Name, s.dc.Name)
+// Explain 返回目标在当前压力值下的分类和出口。spec 的写法见 ParseTarget。
+func (s *Server) Explain(spec string, proto rules.Proto) (ClassifyResult, error) {
+	return ExplainWith(s.cls.Load(), spec, proto, s.Pressure(), s.resi.Name, s.dc.Name)
+}
+
+// ParseTarget 解析命令行和管理接口里的目标写法：
+//
+//	example.com          只有域名或 IP：端口规则不参与匹配
+//	example.com:443      带端口，TCP 和 UDP 的端口规则都算
+//	8.8.8.8:53/udp       带端口和传输层协议（/tcp 或 /udp）
+//	[2001:db8::1]:443    IPv6 带端口时加方括号
+func ParseTarget(spec string) (rules.Target, error) {
+	var t rules.Target
+	host := strings.TrimSpace(spec)
+	if h, n, ok := strings.Cut(host, "/"); ok {
+		switch strings.ToLower(n) {
+		case "tcp":
+			t.Net = rules.TCP
+		case "udp":
+			t.Net = rules.UDP
+		default:
+			return t, fmt.Errorf("目标 %q：斜杠后面只能是 tcp 或 udp", spec)
+		}
+		host = h
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		if h, p, err := net.SplitHostPort(host); err == nil {
+			port, perr := strconv.ParseUint(p, 10, 16)
+			if perr != nil || port == 0 {
+				return t, fmt.Errorf("目标 %q 的端口无效", spec)
+			}
+			host, t.Port = h, uint16(port)
+		}
+	}
+	if host == "" {
+		return t, fmt.Errorf("目标 %q 缺少域名或 IP", spec)
+	}
+	if t.Net != 0 && t.Port == 0 {
+		return t, fmt.Errorf("目标 %q 写了 /%s 但没有端口", spec, t.Net)
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		t.IP = a.Unmap()
+	} else {
+		t.Domain = rules.NormalizeDomain(host)
+	}
+	return t, nil
 }
 
 // ExplainWith 不依赖运行中的服务，供 classify 子命令使用。
-func ExplainWith(cf *rules.Classifier, host string, pressure float64, resiName, dcName string) ClassifyResult {
-	var ip netip.Addr
-	domain := rules.NormalizeDomain(host)
-	if a, err := netip.ParseAddr(host); err == nil {
-		ip, domain = a.Unmap(), ""
+func ExplainWith(cf *rules.Classifier, spec string, proto rules.Proto, pressure float64, resiName, dcName string) (ClassifyResult, error) {
+	t, err := ParseTarget(spec)
+	if err != nil {
+		return ClassifyResult{}, err
 	}
-	cl, site := cf.Lookup(domain, ip)
+	t.Proto = proto
+	cl, site := cf.LookupTarget(t)
 	r := ClassifyResult{
-		Host: host, Class: cl.Name, Policy: cl.Policy.String(), Priority: cl.Priority, Site: site,
+		Host: spec, Class: cl.Name, Policy: cl.Policy.String(), Priority: cl.Priority, Site: site,
 		Bucket: rules.Bucket(site), ResiFraction: cl.Fraction(pressure), ShedAt: -1,
 	}
 	switch cl.Policy {
@@ -60,7 +104,7 @@ func ExplainWith(cf *rules.Classifier, host string, pressure float64, resiName, 
 		// Bucket < 1 - (p-start)/(end-start)  <=>  p < start + (1-Bucket)*(end-start)
 		r.ShedAt = cl.ShedStart + (1-r.Bucket)*(cl.ShedEnd-cl.ShedStart)
 	}
-	return r
+	return r, nil
 }
 
 // ServeAdmin 启动管理接口。reload 用于重新加载规则。
@@ -92,12 +136,26 @@ func (s *Server) ServeAdmin(ctx context.Context, reload func() error) error {
 		writeJSON(w, s.TopFlows(n))
 	})
 	mux.HandleFunc("GET /classify", func(w http.ResponseWriter, r *http.Request) {
-		host := r.URL.Query().Get("host")
+		q := r.URL.Query()
+		host := q.Get("host")
 		if host == "" {
-			http.Error(w, "用法：/classify?host=example.com", http.StatusBadRequest)
+			http.Error(w, "用法：/classify?host=example.com ，带端口写 host=8.8.8.8:53/udp ，按协议写 &protocol=stun", http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, s.Explain(host))
+		var proto rules.Proto
+		if p := q.Get("protocol"); p != "" {
+			var ok bool
+			if proto, ok = rules.ParseProto(p); !ok {
+				http.Error(w, "不认识的协议 "+strconv.Quote(p), http.StatusBadRequest)
+				return
+			}
+		}
+		res, err := s.Explain(host, proto)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, res)
 	})
 	mux.HandleFunc("POST /override", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -138,13 +196,27 @@ func (s *Server) ServeAdmin(ctx context.Context, reload func() error) error {
 	if err != nil {
 		return fmt.Errorf("监听管理端口 %s 失败：%w", s.cfg.Admin, err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	var handler http.Handler = mux
+	if token := s.cfg.AdminToken; token != "" {
+		want := []byte("Bearer " + token)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got := []byte(r.Header.Get("Authorization"))
+			// 比较用时与内容无关，不让人靠响应时间一位一位试出令牌。
+			if subtle.ConstantTimeCompare(got, want) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="tidegate"`)
+				http.Error(w, "需要 Authorization: Bearer <admin_token>", http.StatusUnauthorized)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		srv.Close()
 	}()
 	go srv.Serve(ln)
-	s.log.Info("admin listening", "addr", ln.Addr().String())
+	s.log.Info("admin listening", "addr", ln.Addr().String(), "token_required", s.cfg.AdminToken != "")
 	return nil
 }
 
@@ -185,6 +257,13 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	c("tidegate_sniff_hit_total", "Connections whose domain was recovered by sniffing.", st.Counters.SniffHit)
 	c("tidegate_sniff_miss_total", "Connections where sniffing found no domain.", st.Counters.SniffMiss)
 	c("tidegate_quic_drops_total", "QUIC flows without a domain that were dropped.", st.Counters.QUICDrops)
+	c("tidegate_route_refused_total", "Connections not attempted because the route check failed.", st.Counters.RouteRefused)
+	c("tidegate_udp_reroutes_total", "UDP flows moved to the residential exit because a new session on them required it.", st.Counters.UDPReroutes)
+
+	fmt.Fprintf(&b, "# HELP tidegate_exit_route_ok 1 if traffic of the exit leaves through its expect_interface (always 1 when not configured).\n# TYPE tidegate_exit_route_ok gauge\n")
+	for _, rt := range st.Routes {
+		fmt.Fprintf(&b, "tidegate_exit_route_ok{exit=%q} %g\n", rt.Exit, b2f(rt.OK))
+	}
 
 	fmt.Fprintf(&b, "# HELP tidegate_class_resi_fraction Share of a class kept on the residential exit.\n# TYPE tidegate_class_resi_fraction gauge\n")
 	for _, cl := range st.Classes {

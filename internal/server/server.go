@@ -52,7 +52,15 @@ type Server struct {
 	fallbacks  atomic.Int64
 	evicted    atomic.Int64
 	quicDrops  atomic.Int64
+	reroutes   atomic.Int64 // 备线上的 UDP 流因为出现了该走主线的新会话而改道的次数
 	perClass   atomic.Pointer[[]classCounters]
+
+	// 路由核对的状态：下标 0 主线，1 备线。routeBad 为真表示按现在的路由规则，
+	// 这个出口的流量不会从它配置的网卡出去。
+	routeBad  [2]atomic.Bool
+	sentinels []netip.AddrPort
+	// UDP 丢弃结论的保留时间（纳秒）。
+	dropTTL atomic.Int64
 
 	// 控制面
 	ctl       *control.Controller
@@ -64,6 +72,7 @@ type Server struct {
 	status   Status
 	events   []Event
 	override *override
+	routes   []RouteStatus
 }
 
 type classCounters struct {
@@ -80,6 +89,7 @@ type override struct {
 // New 创建服务。classifier 已由调用方构建好（方便 check 子命令复用）。
 func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, error) {
 	s := &Server{cfg: cfg, log: log, reg: flow.NewRegistry()}
+	s.dropTTL.Store(int64(defaultDropTTL))
 	var err error
 	ttl := cfg.Limits.DNSCacheTTL.D()
 	if s.resi, err = exit.New(cfg.Residential, cfg.Exits[cfg.Residential], ttl); err != nil {
@@ -90,6 +100,9 @@ func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, e
 	}
 	guard := cfg.PrivateTargets != "allow"
 	s.resi.Guard, s.dc.Guard = guard, guard
+	if err := exit.RefreshLocal(); err != nil {
+		log.Warn("读取本机地址失败，发往本机公网地址的请求暂时拦不住", "err", err)
+	}
 	for _, ex := range []*exit.Exit{s.resi, s.dc} {
 		log.Info("exit", "name", ex.Name, "method", ex.Method(), "stats_interface", ex.StatsIface())
 		if err := ex.Verify(); err != nil {
@@ -100,6 +113,9 @@ func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, e
 			// 例如隧道网卡还没起来：照常启动，弹性流量在主线拨号失败时会改走备线。
 			log.Warn("出口自检未通过，先继续启动", "err", err)
 		}
+	}
+	if !s.resi.Enforced() {
+		log.Warn("主线出口没有绑定网卡，也没有配置 expect_interface：隧道的路由不在时，流量会按本机默认路由出去，程序发现不了。建议写上 expect_interface", "exit", s.resi.Name)
 	}
 	s.SetClassifier(cf)
 	s.sem = make(chan struct{}, cfg.Limits.MaxConns)
@@ -127,6 +143,8 @@ func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, e
 		ap, err := netip.ParseAddrPort(t)
 		if err == nil {
 			targets = append(targets, monitor.Target{IP: ap.Addr().Unmap(), Port: ap.Port()})
+			// 探测目标同时用来定期核对出口的去向。
+			s.sentinels = append(s.sentinels, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 			continue
 		}
 		host, portStr, _ := net.SplitHostPort(t)
@@ -176,8 +194,10 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	s.loadState()
+	s.checkRoutes(time.Now())
 	go s.controlLoop(ctx)
 	go s.janitor(ctx)
+	go s.watchRoutes(ctx)
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -253,7 +273,7 @@ func (s *Server) route(cl *rules.Class, bucket float64) (ex *exit.Exit, onResi, 
 	case rules.Datacenter:
 		return s.dc, false, false, true
 	case rules.Pinned:
-		if s.down.Load() && s.cfg.PinnedWhenDown == "fallback" && !s.cfg.DryRun {
+		if (s.down.Load() || s.routeBad[0].Load()) && s.cfg.PinnedWhenDown == "fallback" && !s.cfg.DryRun {
 			return s.dc, false, false, true
 		}
 		return s.resi, true, false, true
@@ -337,7 +357,7 @@ func (s *Server) handleConnect(ctx context.Context, c *net.TCPConn, dest socks5.
 		}
 	}
 
-	cl, site := cf.Lookup(domain, dest.IP)
+	cl, site := cf.LookupTarget(rules.Target{Domain: domain, IP: dest.IP, Port: dest.Port, Net: rules.TCP})
 	bucket := rules.Bucket(site)
 	ex, onResi, shed, ok := s.route(cl, bucket)
 	if !ok {

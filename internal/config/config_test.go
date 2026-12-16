@@ -117,3 +117,57 @@ func TestValidateNew(t *testing.T) {
 		t.Errorf("geodata = %+v", c.GeoData)
 	}
 }
+
+// 0.4.0 新增的校验：会让流量悄悄走错出口的配置直接拒绝。
+func TestValidateLeakGuards(t *testing.T) {
+	bad := map[string]struct{ body, wants string }{
+		"源地址引流又开着 IPv6": {
+			"exits:\n  resi: {local_addr: 10.60.0.25, ipv6: true}\n  dc: {}\n", "local_addr6"},
+		"只有 IPv6 源地址": {
+			"exits:\n  resi: {local_addr6: '2001:db8::25', ipv6: true}\n  dc: {}\n", "local_addr"},
+		"local_addr 写成了 IPv6": {
+			"exits:\n  resi: {local_addr: '2001:db8::25'}\n  dc: {}\n", "IPv4"},
+		"local_addr6 写成了 IPv4": {
+			"exits:\n  resi: {local_addr: 10.60.0.25, local_addr6: 10.60.0.26, ipv6: true}\n  dc: {}\n", "IPv6"},
+		"写了 local_addr6 没开 ipv6": {
+			"exits:\n  resi: {local_addr: 10.60.0.25, local_addr6: '2001:db8::25'}\n  dc: {}\n", "ipv6"},
+		"route_mark 没有 expect_interface": {
+			"exits:\n  resi: {gid: tunnel1, route_mark: 0x101}\n  dc: {}\n", "expect_interface"},
+		"按属组引流核对去向缺标记": {
+			"exits:\n  resi: {gid: tunnel1, expect_interface: wgt1}\n  dc: {}\n", "route_mark"},
+		"核对的网卡和绑定的网卡不同": {
+			"exits:\n  resi: {bind_interface: wgt1, expect_interface: wgt2}\n  dc: {}\n", "expect_interface"},
+		"核对的网卡名不合法": {
+			"exits:\n  resi: {local_addr: 10.60.0.25, expect_interface: ../x}\n  dc: {}\n", "网卡名"},
+		"管理接口对外又没有令牌": {
+			base + "admin: 0.0.0.0:9090\n", "admin_token"},
+		"管理接口监听内网地址又没有令牌": {
+			base + "admin: 10.90.0.1:9090\n", "admin_token"},
+		"令牌太短": {
+			base + "admin: 127.0.0.1:9090\nadmin_token: short\n", "admin_token"},
+		"令牌带空白": {
+			base + "admin: 127.0.0.1:9090\nadmin_token: 'abcdefgh ijklmnopq'\n", "admin_token"},
+	}
+	for name, tc := range bad {
+		_, err := load(t, tc.body)
+		if err == nil || !strings.Contains(err.Error(), tc.wants) {
+			t.Errorf("%s：err = %v，应包含 %q", name, err, tc.wants)
+		}
+	}
+	good := map[string]string{
+		"源地址引流不开 IPv6":   "exits:\n  resi: {local_addr: 10.60.0.25, expect_interface: wgt3}\n  dc: {}\n",
+		"两个地址族都有源地址":     "exits:\n  resi: {local_addr: 10.60.0.25, local_addr6: '2001:db8::25', ipv6: true}\n  dc: {}\n",
+		"另有引流方式时可以只写一个":  "exits:\n  resi: {local_addr: 10.60.0.25, fwmark: 0x101, ipv6: true}\n  dc: {}\n",
+		"按属组引流带标记核对":     "exits:\n  resi: {gid: tunnel1, expect_interface: wgt1, route_mark: 0x101}\n  dc: {}\n",
+		"绑定网卡同时写同一块核对网卡": "exits:\n  resi: {bind_interface: wgt1, expect_interface: wgt1}\n  dc: {}\n",
+		"备线出口也可以核对":      "exits:\n  resi: {bind_interface: wgt1}\n  dc: {expect_interface: eth0}\n",
+		"管理接口在回环上可以不设令牌": base + "admin: 127.0.0.1:9090\n",
+		"管理接口在 IPv6 回环上": base + "admin: '[::1]:9090'\n",
+		"管理接口对外并设了令牌":    base + "admin: 0.0.0.0:9090\nadmin_token: 0123456789abcdef\n",
+	}
+	for name, body := range good {
+		if _, err := load(t, body); err != nil {
+			t.Errorf("%s：不应报错：%v", name, err)
+		}
+	}
+}

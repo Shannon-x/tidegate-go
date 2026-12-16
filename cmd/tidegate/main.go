@@ -32,7 +32,7 @@ import (
 	"tidegate/internal/server"
 )
 
-var version = "0.3.1"
+var version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -167,16 +167,27 @@ func cmdRun(args []string) error {
 func cmdClassify(args []string) error {
 	fs := flag.NewFlagSet("classify", flag.ExitOnError)
 	pressure := fs.Float64("p", 0, "假设的压力值（0 到 1）")
+	protoName := fs.String("protocol", "", "假设识别出的协议（目前只有 stun）")
 	cfg, cf, _, err := loadAll(fs, args)
 	if err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return fmt.Errorf("请给出至少一个域名或 IP")
+		return fmt.Errorf("请给出至少一个目标：域名或 IP，可以带端口和协议，如 example.com:443、8.8.8.8:53/udp")
+	}
+	var proto rules.Proto
+	if *protoName != "" {
+		var ok bool
+		if proto, ok = rules.ParseProto(*protoName); !ok {
+			return fmt.Errorf("不认识的协议 %q", *protoName)
+		}
 	}
 	fmt.Printf("%-36s %-12s %-11s %-6s %-8s %-10s %s\n", "目标", "类别", "策略", "优先级", "出口", "卸载压力", "站点")
 	for _, h := range fs.Args() {
-		r := server.ExplainWith(cf, h, *pressure, cfg.Residential, cfg.Datacenter)
+		r, err := server.ExplainWith(cf, h, proto, *pressure, cfg.Residential, cfg.Datacenter)
+		if err != nil {
+			return err
+		}
 		shed, prio := "-", "-"
 		if r.ShedAt >= 0 {
 			shed = strconv.FormatFloat(r.ShedAt, 'f', 2, 64)
@@ -218,7 +229,7 @@ func cmdCheck(args []string) error {
 
 	fmt.Println("\n出口实测：")
 	ips := map[string]string{}
-	failed := false
+	failed, unguarded := false, false
 	for _, name := range []string{cfg.Residential, cfg.Datacenter} {
 		ex, err := exit.New(name, cfg.Exits[name], time.Minute)
 		if err != nil {
@@ -239,6 +250,37 @@ func cmdCheck(args []string) error {
 				fmt.Printf("    读不到网卡 %s 的流量计数，占用率信号不会生效\n", si)
 				failed = true
 			}
+		}
+		// 先看内核打算怎么送，再实际发包：去向不对时下面的探测根本不会发出去。
+		routeOK := true
+		for _, t := range cfg.Probe.Targets {
+			ap, err := netip.ParseAddrPort(t)
+			if err != nil {
+				continue
+			}
+			dst := ap.Addr().Unmap()
+			if dst.Is6() && !ex.SupportsIPv6() {
+				continue
+			}
+			desc, err := ex.DescribeRoute(dst)
+			if err != nil {
+				desc = fmt.Sprintf("没有可用的路由（%v）", err)
+			}
+			fmt.Printf("    去向 %-22s %s\n", dst, desc)
+			if err := ex.CheckRoute(dst, syscall.IPPROTO_TCP, ap.Port()); err != nil {
+				routeOK = false
+			}
+		}
+		switch want := ex.ExpectInterface(); {
+		case want == "":
+		case routeOK:
+			fmt.Printf("    路由核对通过：流量从 %s 出去\n", want)
+		default:
+			fmt.Printf("    路由核对未通过：流量不会从 %s 出去，这个出口现在会拒绝所有连接\n", want)
+			failed = true
+		}
+		if name == cfg.Residential && !ex.Enforced() {
+			unguarded = true
 		}
 		for _, t := range cfg.Probe.Targets {
 			host, portStr, _ := net.SplitHostPort(t)
@@ -271,6 +313,11 @@ func cmdCheck(args []string) error {
 	if a, b := ips[cfg.Residential], ips[cfg.Datacenter]; a != "" && a == b {
 		fmt.Println("\n警告：两个出口的出口 IP 相同，主线出口的流量并没有真正走隧道。请检查出口的引流设置和本机的策略路由、防火墙打标规则。")
 		failed = true
+	}
+	if unguarded {
+		fmt.Printf("\n提示：主线出口 %s 没有绑定网卡，也没有写 expect_interface。它的流量靠本机的策略路由进隧道：\n"+
+			"哪天隧道的路由不在了，流量会按默认路由从备线出去，程序发现不了。\n"+
+			"建议在这个出口下写上 expect_interface: <隧道网卡名>（按属组引流时再加 route_mark）。\n", cfg.Residential)
 	}
 	if failed {
 		return fmt.Errorf("出口实测未全部通过")

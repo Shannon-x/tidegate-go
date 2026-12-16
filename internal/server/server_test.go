@@ -83,6 +83,16 @@ func whoamiUDP(pc net.PacketConn) {
 
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 	t.Helper()
+	return newEnvPorts(t, func(cfg *config.Config, _, _ uint16) {
+		if mutate != nil {
+			mutate(cfg)
+		}
+	})
+}
+
+// newEnvPorts 和 newEnv 一样，只是把回显服务的 TCP、UDP 端口也交给 mutate，方便写端口规则。
+func newEnvPorts(t *testing.T, mutate func(cfg *config.Config, tcpPort, udpPort uint16)) *env {
+	t.Helper()
 	tln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -125,9 +135,7 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 		},
 		Sniff: config.Sniff{Ports: []uint16{tcpPort}},
 	}
-	if mutate != nil {
-		mutate(cfg)
-	}
+	mutate(cfg, tcpPort, uint16(upc.LocalAddr().(*net.UDPAddr).Port))
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
@@ -705,24 +713,24 @@ func TestPrivateTargetsRejected(t *testing.T) {
 
 func TestExplain(t *testing.T) {
 	e := newEnv(t, nil)
-	r := e.srv.Explain("chat.ai.test")
+	r := mustExplain(t, e.srv, "chat.ai.test")
 	if r.Class != "pinned" || r.Exit != "resi" || r.ShedAt != -1 {
 		t.Errorf("固定类说明不对：%+v", r)
 	}
-	r = e.srv.Explain("video.test")
+	r = mustExplain(t, e.srv, "video.test")
 	if r.Class != "bulk" || r.ShedAt < 0 || r.ShedAt > 0.4 {
 		t.Errorf("视频类说明不对：%+v", r)
 	}
 	// ShedAt 必须与实际选路一致：略低于它走主线，略高于它走备线。
 	for i := 0; i < 50; i++ {
 		h := fmt.Sprintf("n%d.test", i)
-		r := e.srv.Explain(h)
+		r := mustExplain(t, e.srv, h)
 		e.srv.setPressure(r.ShedAt - 0.001)
-		if got := e.srv.Explain(h).Exit; got != "resi" {
+		if got := mustExplain(t, e.srv, h).Exit; got != "resi" {
 			t.Fatalf("%s 在压力略低于 %.3f 时应走主线，实际 %s", h, r.ShedAt, got)
 		}
 		e.srv.setPressure(r.ShedAt + 0.001)
-		if got := e.srv.Explain(h).Exit; got != "dc" {
+		if got := mustExplain(t, e.srv, h).Exit; got != "dc" {
 			t.Fatalf("%s 在压力略高于 %.3f 时应走备线，实际 %s", h, r.ShedAt, got)
 		}
 	}
@@ -779,4 +787,13 @@ func BenchmarkRelayThroughput(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func mustExplain(t *testing.T, s *Server, spec string) ClassifyResult {
+	t.Helper()
+	r, err := s.Explain(spec, 0)
+	if err != nil {
+		t.Fatalf("Explain(%q)：%v", spec, err)
+	}
+	return r
 }

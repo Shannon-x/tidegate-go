@@ -18,7 +18,7 @@ import (
 // Event 是一次值得记录的控制动作，保留最近若干条供状态页查看。
 type Event struct {
 	Time   time.Time `json:"time"`
-	Kind   string    `json:"kind"` // raise / lower / down / up / evict / override
+	Kind   string    `json:"kind"` // raise / lower / down / up / evict / override / route-bad / route-ok
 	From   float64   `json:"from"`
 	To     float64   `json:"to"`
 	Cause  string    `json:"cause,omitempty"`
@@ -67,6 +67,7 @@ type Status struct {
 	ActiveFlows        int64         `json:"active_flows"`
 	Controller         control.State `json:"controller"`
 	Classes            []ClassStatus `json:"classes"`
+	Routes             []RouteStatus `json:"routes"`
 	Counters           Counters      `json:"counters"`
 }
 
@@ -81,6 +82,10 @@ type Counters struct {
 	Fallbacks  int64 `json:"fallbacks"`
 	Evicted    int64 `json:"evicted"`
 	QUICDrops  int64 `json:"quic_drops"`
+	// RouteRefused 是因为路由核对没通过而没有发起的连接数；UDPReroutes 是备线上的 UDP 流
+	// 因为出现了该走主线的新会话而改到主线的次数。
+	RouteRefused int64 `json:"route_refused"`
+	UDPReroutes  int64 `json:"udp_reroutes"`
 }
 
 func (s *Server) addEvent(e Event) {
@@ -92,11 +97,27 @@ func (s *Server) addEvent(e Event) {
 	s.mu.Unlock()
 }
 
-// Snapshot 返回最近一次控制循环生成的状态。
+// Snapshot 返回最近一次控制循环生成的状态。其中的计数器、活跃连接数和出口的去向核对结果
+// 取当前值：路由出问题时，不用等到下一轮控制循环就能在状态页上看到。
 func (s *Server) Snapshot() Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.status
+	st := s.status
+	st.Routes = s.routes
+	s.mu.Unlock()
+	st.ActiveFlows = s.reg.Count()
+	st.Counters = s.counters()
+	return st
+}
+
+func (s *Server) counters() Counters {
+	return Counters{
+		Accepted: s.accepted.Load(), OverLimit: s.overLimit.Load(), Rejected: s.rejected.Load(), Forbidden: s.forbidden.Load(),
+		SniffHit: s.sniffHit.Load(), SniffMiss: s.sniffMiss.Load(),
+		DialErrors: s.dialErrors.Load(), Fallbacks: s.fallbacks.Load(),
+		Evicted: s.evicted.Load(), QUICDrops: s.quicDrops.Load(),
+		RouteRefused: s.resi.RouteRefused.Load() + s.dc.RouteRefused.Load(),
+		UDPReroutes:  s.reroutes.Load(),
+	}
 }
 
 // Events 返回最近的控制事件（时间正序）。
@@ -235,12 +256,7 @@ func (s *Server) tick(ctx context.Context, now time.Time) {
 		Probe: ps, ResiMbps: resiMbps, DCMbps: dcMbps, Util: util,
 		CapacityMbps: cfg.Control.CapacityMbps,
 		ActiveFlows:  s.reg.Count(), Controller: s.ctl.State(),
-		Counters: Counters{
-			Accepted: s.accepted.Load(), OverLimit: s.overLimit.Load(), Rejected: s.rejected.Load(), Forbidden: s.forbidden.Load(),
-			SniffHit: s.sniffHit.Load(), SniffMiss: s.sniffMiss.Load(),
-			DialErrors: s.dialErrors.Load(), Fallbacks: s.fallbacks.Load(),
-			Evicted: s.evicted.Load(), QUICDrops: s.quicDrops.Load(),
-		},
+		Counters: s.counters(),
 	}
 	if ov != nil {
 		st.Override, st.OverrideUntil = &ov.pressure, &ov.until
@@ -263,6 +279,7 @@ func (s *Server) tick(ctx context.Context, now time.Time) {
 		st.Classes = append(st.Classes, cs)
 	}
 	s.mu.Lock()
+	st.Routes = s.routes
 	s.status = st
 	s.mu.Unlock()
 

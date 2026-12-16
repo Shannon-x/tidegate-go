@@ -11,6 +11,11 @@
       隧道 wgt3 的地址是 10.60.0.25，ip rule from 10.60.0.25 查表走隧道。
       tidegate：主线出口 local_addr: 10.60.0.25，备线出口走默认路由。
 
+  三、核对去向（expect_interface）
+      在上面两种接法上分别把隧道的路由拿掉、把策略路由规则删掉、把网卡关掉，
+      看 tidegate 是否在发包之前就拒绝，以及没有这项设置时流量会去哪里。
+      另外在真实的选路和防火墙规则下过一遍端口规则、协议规则和 UDP 的改判。
+
 “互联网”上的测试服务器回报它看到的来源地址，由此判断每条连接实际走了哪个出口。
 隧道用 veth 代替（沙箱里没有 WireGuard 模块），策略路由和防火墙规则与实际机器上是同一套机制。
 
@@ -244,21 +249,54 @@ def tcp_whoami(proxy, host, port=4000, timeout=6, source=None):
     return data.strip().decode(errors='replace') or None
 
 
-def udp_whoami(proxy, host, port=4000, timeout=4):
-    try:
-        control, bound = socks_open(proxy, 3, '0.0.0.0', 0)
-    except (OSError, AssertionError):
-        return None
-    relay = (proxy[0] if bound[0] in ('0.0.0.0', '::') else bound[0], bound[1])
-    with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
+class UDPAssociation:
+    """一个 SOCKS5 UDP 关联。同一个关联上发往同一目标的数据报，在 tidegate 里是同一条流。"""
+
+    def __init__(self, proxy, timeout=4):
+        self.control, bound = socks_open(proxy, 3, '0.0.0.0', 0)
+        self.relay = (proxy[0] if bound[0] in ('0.0.0.0', '::') else bound[0], bound[1])
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(timeout)
+
+    def exchange(self, host, port, payload):
+        """发一个数据报，返回对端回的负载；没有回音时返回 None。"""
         try:
-            sock.sendto(b'\0\0\0' + socks_address(host, port) + b'ping', relay)
-            frame = sock.recv(65536)
+            self.sock.sendto(b'\0\0\0' + socks_address(host, port) + payload, self.relay)
+            frame = self.sock.recv(65536)
         except OSError:
             return None
-    skip = 4 + {1: 4, 4: 16}.get(frame[3], 1 + frame[4]) + 2
-    return frame[skip:].partition(b'|')[0].decode(errors='replace')
+        skip = 4 + {1: 4, 4: 16}.get(frame[3], 1 + frame[4]) + 2
+        return frame[skip:]
+
+    def whoami(self, host, port=4000, payload=b'ping'):
+        """测试服务器回的是 "来源IP|负载"。"""
+        reply = self.exchange(host, port, payload)
+        return reply.partition(b'|')[0].decode(errors='replace') if reply else None
+
+    def close(self):
+        self.sock.close()
+        self.control.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def udp_whoami(proxy, host, port=4000, timeout=4, payload=b'ping'):
+    try:
+        association = UDPAssociation(proxy, timeout)
+    except (OSError, AssertionError):
+        return None
+    with association:
+        return association.whoami(host, port, payload)
+
+
+# 一条 STUN Binding 请求：类型 0x0001，属性长度 0，魔数，12 字节事务号。
+STUN_BINDING = struct.pack('!HHI', 0x0001, 0, 0x2112A442) + bytes(range(12))
+# 一条 DNS 查询：probe.test 的 A 记录。
+DNS_QUERY = struct.pack('!HHHHHH', 0x4242, 0x0100, 1, 0, 0, 0) + b'\x05probe\x04test\x00' + struct.pack('!HH', 1, 1)
 
 
 def client_mode(args):
@@ -298,8 +336,10 @@ class Instance:
     """一个 tidegate 实例。resi、dc 是 YAML 的行内映射，写出口的引流方式。"""
     next_admin = 9190
 
-    def __init__(self, tidegate, work, name, listen, resi, dc):
+    def __init__(self, tidegate, work, name, listen, resi, dc, classes='', interval='1s'):
         self.tidegate, self.name = tidegate, name
+        # 状态页的时间要等第一轮控制循环才有；探测间隔调长的实例只等管理接口起来。
+        self.slow = interval != '1s'
         host, port = listen.rsplit(':', 1)
         self.proxy = (host, int(port))
         self.admin_port = Instance.next_admin
@@ -313,11 +353,11 @@ exits:
   resi: {{{resi}, dns: ["{WEB}:53"], connect_timeout: 2s}}
   dc:   {{{dc}, dns: ["{WEB}:53"], connect_timeout: 2s}}
 classes:
-  - {{name: pinned, policy: pinned, rules: ["ai.test"]}}
+{classes}  - {{name: pinned, policy: pinned, rules: ["ai.test"]}}
 default: {{name: general, policy: elastic}}
 probe:
   targets: ["{ANCHOR_A}:443", "{ANCHOR_B}:443"]
-  interval: 1s
+  interval: {interval}
   timeout: 400ms
   down_after: 3
 control:
@@ -331,7 +371,7 @@ control:
             child = subprocess.Popen([self.tidegate, 'run', '-c', str(self.config)], stdin=subprocess.DEVNULL,
                                      stdout=output, stderr=subprocess.STDOUT, **popen)
             try:
-                wait(lambda: self.status() is not None and self.status()['time'] > '0002', 15, f'{self.name} 启动')
+                wait(lambda: self.status() is not None and (self.slow or self.status()['time'] > '0002'), 15, f'{self.name} 启动')
                 yield child
             finally:
                 if child.poll() is None:
@@ -349,6 +389,9 @@ control:
     def status(self):
         return self.admin('/status')['status']
 
+    def status_events(self):
+        return self.admin('/events') or []
+
     def pressure(self, value):
         self.admin(f'/override?pressure={value}', 'POST')
         wait(lambda: abs(self.status()['pressure'] - value) < 1e-9, 5, '压力值生效')
@@ -359,8 +402,18 @@ control:
     def tcp(self, host, **kw):
         return tcp_whoami(self.proxy, host, **kw)
 
-    def udp(self, host):
-        return udp_whoami(self.proxy, host)
+    def udp(self, host, **kw):
+        return udp_whoami(self.proxy, host, **kw)
+
+    def route(self, exit_name='resi'):
+        """状态页里某个出口的去向核对结果。"""
+        return next(r for r in self.status()['routes'] if r['exit'] == exit_name)
+
+    def hold(self, host, port=80):
+        """经 tidegate 开一条不会自己结束的连接：只发半行请求，对端一直等下文。"""
+        s, _ = socks_open(self.proxy, 1, host, port)
+        s.sendall(b'GET /')
+        return s
 
 
 class Report:
@@ -396,6 +449,54 @@ def guard_drops():
     return sum(int(part.split()[0]) for part in out.split('packets')[1:])
 
 
+# 第三部分用的两张表。astray 数的是“带着隧道源地址、却要从默认网卡出去”的包，分两种：
+# 新发起的（TCP 的 SYN 和所有 UDP 数据报），以及此前已经建立的 TCP 连接后续的包。
+# 判断只用前一种：后一种里混着路由变化之前建立的连接的收尾包（断开时的 RST、重发的 FIN），
+# 这些包内核照新的路由发，程序拦不住，README 的“核对去向”里有说明。
+# widenat 是一条宽泛的 NAT 规则（很多机器上都有类似的一条），它会把走错路的包改成备线的地址发出去。
+NFT_ASTRAY = '''
+table inet astray {
+  chain post {
+    type filter hook postrouting priority -10; policy accept;
+    oifname "eth0" ip saddr %(src)s tcp flags & (syn | ack) == syn counter comment "new"
+    oifname "eth0" ip saddr %(src)s meta l4proto udp counter comment "new"
+    oifname "eth0" ip saddr %(src)s tcp flags & (syn | ack) != syn counter comment "tail"
+  }
+}
+''' % {'src': R3_SRC}
+NFT_WIDENAT = '''
+table ip widenat {
+  chain post {
+    type nat hook postrouting priority 110; policy accept;
+    oifname "eth0" masquerade
+  }
+}
+'''
+
+
+def nft_load(text):
+    done = subprocess.run(['nft', '-f', '-'], input=text, text=True, capture_output=True)
+    if done.returncode:
+        raise RuntimeError('nft 规则装载失败：' + done.stderr)
+
+
+def astray_packets(kind='new'):
+    out = run('nft', 'list', 'chain', 'inet', 'astray', 'post').stdout
+    return sum(int(line.split('packets')[1].split()[0]) for line in out.splitlines()
+               if 'packets' in line and f'comment "{kind}"' in line)
+
+
+def closed_within(sock, seconds):
+    """连接是否在这段时间内被对端关闭。"""
+    sock.settimeout(seconds)
+    try:
+        return sock.recv(1) == b''
+    except socket.timeout:
+        return False
+    except OSError:
+        return True
+
+
 def inner(args):
     work = Path(args.work)
     tidegate = args.tidegate
@@ -416,8 +517,8 @@ def inner(args):
     tunnel_routes('wgt3', '10.60.0.26', '201')
     load_dc_rules()
 
-    def make(name, listen, resi, dc):
-        return Instance(tidegate, work, name, listen, resi, dc)
+    def make(name, listen, resi, dc, **kw):
+        return Instance(tidegate, work, name, listen, resi, dc, **kw)
 
     ln1 = make('ln1', f'{HOST}:1081', f'gid: {GID1}, stats_interface: wgt1', f'local_addr: {DC_SRC}')
     ln2 = make('ln2', f'{HOST}:1082', f'gid: {GID2}, stats_interface: wgt2', f'local_addr: {DC_SRC}')
@@ -616,10 +717,222 @@ def inner(args):
         report.note('表里没有任何路由（也没有 unreachable 兜底）时固定类的去向', where(got) + '；包带着隧道源地址从默认网卡发出，这里因为没有回程而不通，真实机器上若有宽泛的 NAT 规则就会变成从备线 IP 出去')
         tunnel_routes('wgt3', '10.60.0.26', '201')
 
+    part_three(report, make, fresh)
+
     (work / 'results.json').write_text(json.dumps(report.rows, ensure_ascii=False, indent=1))
     total = sum(1 for row in report.rows if row['ok'] is not None)
     print(f'\n{total - report.failed} 项通过，{report.failed} 项失败。', flush=True)
     return 1 if report.failed else 0
+
+
+def part_three(report, make, fresh):
+    """核对去向、端口和协议规则、UDP 改判：都在真实的选路和防火墙规则下过一遍。"""
+    def last(done):
+        """check 输出里最能说明结果的一行：有路由核对的结论就用它，否则用最后一行。"""
+        lines = [line.strip() for line in (done.stdout + done.stderr).splitlines() if line.strip()]
+        verdict = [line for line in lines if '路由核对' in line or line.startswith('错误')]
+        return (verdict or lines or [''])[-1][:200]
+
+    # ================================================================== 三（甲）按源地址查表
+    report.section('三、核对去向：按源地址查表的线路')
+    plain = make('ln3', f'{HOST}:1087', f'local_addr: {R3_SRC}, stats_interface: wgt3', 'ipv6: false')
+    # 探测间隔放到 30 秒：下面“1 秒内发现”的几项只能靠内核的路由变化通知，等不到定时核对。
+    guarded = make('ln3x', f'{HOST}:1088', f'local_addr: {R3_SRC}, stats_interface: wgt3, expect_interface: wgt3',
+                   'ipv6: false', interval='30s')
+    nft_load(NFT_ASTRAY)
+    done = guarded.check()
+    report.check('check 通过，并报告主线出口的流量从 wgt3 出去', done.returncode == 0 and '路由核对通过：流量从 wgt3 出去' in done.stdout, last(done))
+    done = plain.check()
+    report.check('没写 expect_interface 时 check 给出提示', done.returncode == 0 and '没有写 expect_interface' in done.stdout)
+
+    with ExitStack() as stack, ExitStack() as comparison:
+        comparison.enter_context(plain.running())
+        stack.enter_context(guarded.running())
+        got = guarded.tcp(fresh('ai.test'))
+        report.check('路由正常时固定类 TCP 从主线三出去', got == R3_WAN, where(got))
+        got = guarded.udp(fresh('ai.test'))
+        report.check('路由正常时固定类 UDP 从主线三出去', got == R3_WAN, where(got))
+        report.check('状态页显示主线出口的去向核对通过', guarded.route()['ok'] is True, guarded.route())
+
+        # ---- 隧道的路由没了，也没有 unreachable 兜底：查表落空，回到主表，要从默认网卡出去。
+        held_plain, held = plain.hold(fresh('ai.test')), guarded.hold(fresh('ai.test'))
+        time.sleep(0.8)  # 等两条连接都拨出去
+        report.check('两个实例各有一条固定类的长连接', plain.status()['active_flows'] == 1 and guarded.status()['active_flows'] == 1,
+                     f'{plain.status()["active_flows"]} / {guarded.status()["active_flows"]}')
+        nft_load(NFT_WIDENAT)
+        run('ip', 'route', 'flush', 'table', '201')
+        started = time.monotonic()
+        wait(lambda: not guarded.route()['ok'], 3, '发现去向不对')
+        took = time.monotonic() - started
+        report.check('路由表被清空后 1 秒内发现去向不对（靠内核的路由变化通知，定时核对要等 30 秒）', took < 1, f'{took:.2f} 秒；{guarded.route().get("detail", "")}')
+        report.check('已有的固定类连接随即被断开', closed_within(held, 2))
+        report.check('对照：没写 expect_interface 的实例，已有连接还留着', not closed_within(held_plain, 0.5))
+
+        before = astray_packets()
+        got = plain.tcp(fresh('ai.test'), timeout=5)
+        report.check('对照：没写 expect_interface 时，固定类从备线主 IP 出去了（这就是要堵的漏点）', got == DC_MAIN and astray_packets() > before,
+                     f'{where(got)}；带隧道源地址从默认网卡出去的 SYN 和 UDP 包数 {before} → {astray_packets()}')
+        # 对照用的实例到此为止：它的探测包也会走错路，留着会混进下面的计数。
+        held_plain.close()
+        comparison.close()
+        time.sleep(0.3)
+        before, refused = astray_packets(), guarded.status()['counters']['route_refused']
+        got_tcp = guarded.tcp(fresh('ai.test'), timeout=5)
+        got_udp = guarded.udp(fresh('ai.test'), timeout=2)
+        time.sleep(1.2)  # 再留出一点时间，覆盖至少一轮链路探测（被拒绝的探测会很快重试）
+        after, refused_after = astray_packets(), guarded.status()['counters']['route_refused']
+        report.check('写了 expect_interface 时，固定类 TCP 和 UDP 都被拒绝', got_tcp is None and got_udp is None, f'{where(got_tcp)} / {where(got_udp)}')
+        report.check('而且没有发起任何新连接：TCP 的 SYN、UDP 数据报、域名解析和链路探测的包都没有从默认网卡出去', after == before,
+                     f'带隧道源地址从默认网卡出去的 SYN 和 UDP 包数 {before} → {after}')
+        report.check('拒绝次数记在 route_refused 里', refused_after > refused, f'{refused} → {refused_after}')
+        got = guarded.tcp(fresh('web.test'), timeout=6)
+        report.check('普通类这时改走备线', got == DC_MAIN, where(got))
+        done = guarded.check()
+        report.check('这时跑 check 不通过，并指出流量不会从 wgt3 出去', done.returncode != 0 and '路由核对未通过' in done.stdout, last(done))
+        held.close()
+
+        tunnel_routes('wgt3', '10.60.0.26', '201')
+        started = time.monotonic()
+        wait(lambda: guarded.route()['ok'], 3, '发现去向恢复')
+        report.check('路由恢复后 1 秒内重新放行', time.monotonic() - started < 1, f'{time.monotonic() - started:.2f} 秒')
+        got = guarded.tcp(fresh('ai.test'))
+        report.check('固定类重新从主线三出去', got == R3_WAN, where(got))
+        kinds = [event['kind'] for event in guarded.status_events()]
+        report.check('事件记录里有 route-bad 和 route-ok', 'route-bad' in kinds and 'route-ok' in kinds, kinds)
+
+        # ---- 策略路由规则被删（路由表还在）：同样是回到主表。
+        run('ip', 'rule', 'del', 'from', R3_SRC, 'lookup', '201', 'pref', '2010')
+        wait(lambda: not guarded.route()['ok'], 3, '发现规则被删')
+        before = astray_packets()
+        got = guarded.tcp(fresh('ai.test'), timeout=5)
+        report.check('策略路由规则被删后，固定类被拒绝，没有包发出去', got is None and astray_packets() == before, where(got))
+        run('ip', 'rule', 'add', 'from', R3_SRC, 'lookup', '201', 'pref', '2010')
+        wait(lambda: guarded.route()['ok'], 3, '发现规则恢复')
+
+        # ---- 网卡关掉（有 unreachable 兜底）：内核本来就不会放行，这里看 tidegate 的判断是否一致。
+        run('ip', 'link', 'set', 'wgt3', 'down')
+        wait(lambda: not guarded.route()['ok'], 3, '发现网卡关闭')
+        got = guarded.tcp(fresh('ai.test'), timeout=5)
+        report.check('隧道网卡关掉后，固定类被拒绝', got is None, f'{where(got)}；{guarded.route().get("detail", "")}')
+        run('ip', 'link', 'set', 'wgt3', 'up')
+        tunnel_routes('wgt3', '10.60.0.26', '201')
+        wait(lambda: guarded.route()['ok'], 3, '发现网卡恢复')
+        got = guarded.tcp(fresh('ai.test'))
+        report.check('网卡恢复后固定类从主线三出去', got == R3_WAN, where(got))
+
+        # ---- 发往本机自己的公网地址
+        with socket.socket() as listener:
+            listener.bind((DC_ALT, 4001))
+            listener.listen(4)
+            listener.settimeout(1)
+            got = guarded.tcp(DC_ALT, port=4001, timeout=3)
+            try:
+                listener.accept()[0].close()
+                reached = True
+            except socket.timeout:
+                reached = False
+            report.check('目标是本机自己的公网地址时拒绝连接（不让外面的人借它访问本机的服务）', got is None and not reached,
+                         f'本机监听的端口{"收到了" if reached else "没有收到"}连接')
+    run('nft', 'delete', 'table', 'ip', 'widenat')
+
+    never = make('ln3n', f'{HOST}:1091', f'local_addr: {R3_SRC}, expect_interface: wgt9', 'ipv6: false')
+    done = never.check()
+    report.check('expect_interface 写了一块不存在的网卡时 check 不通过', done.returncode != 0 and '路由核对未通过' in done.stdout, last(done))
+    both = make('ln3v6', f'{HOST}:1092', f'local_addr: {R3_SRC}, ipv6: true', 'ipv6: false')
+    done = both.check()
+    report.check('只按 IPv4 源地址引流却打开 IPv6 的配置被拒绝', done.returncode != 0 and 'local_addr6' in done.stderr + done.stdout, last(done))
+
+    # ================================================================== 三（乙）按属组打标
+    report.section('三、核对去向：按属组打标的线路')
+    marked = make('ln1x', f'{HOST}:1089', f'gid: {GID1}, stats_interface: wgt1, expect_interface: wgt1, route_mark: 0x101',
+                  f'local_addr: {DC_SRC}', interval='30s')
+    done = marked.check()
+    report.check('check 通过，并报告主线出口的流量从 wgt1 出去', done.returncode == 0 and '路由核对通过：流量从 wgt1 出去' in done.stdout, last(done))
+    if shutil.which('setpriv'):
+        # 自带的 systemd 单元以非特权用户运行，只留三项能力。核对去向用的查询不需要特权，这里照那样跑一遍。
+        caps = '+net_raw,+net_admin,+setgid'
+        done = run('setpriv', '--reuid', '65534', '--regid', '65534', '--clear-groups', '--inh-caps', caps, '--ambient-caps', caps,
+                   marked.tidegate, 'check', '-c', marked.config, '-url', f'http://{WEB}/ip', check=False)
+        report.check('以非特权用户、只带三项能力运行时（和自带的 systemd 单元一样），去向核对照常通过',
+                     done.returncode == 0 and '路由核对通过：流量从 wgt1 出去' in done.stdout, last(done))
+    wrong = make('ln1w', f'{HOST}:1093', f'gid: {GID1}, expect_interface: wgt1, route_mark: 0x102', f'local_addr: {DC_SRC}')
+    done = wrong.check()
+    report.check('route_mark 写成另一条线的标记时 check 不通过', done.returncode != 0 and '路由核对未通过' in done.stdout, last(done))
+    missing = make('ln1q', f'{HOST}:1094', f'gid: {GID1}, expect_interface: wgt1', f'local_addr: {DC_SRC}')
+    done = missing.check()
+    report.check('按属组引流又要核对去向、却没写 route_mark 的配置被拒绝', done.returncode != 0 and 'route_mark' in done.stderr + done.stdout, last(done))
+
+    both = make('ln1xm', f'{HOST}:1095', f'gid: {GID1}, fwmark: 0x101, stats_interface: wgt1, expect_interface: wgt1',
+                f'local_addr: {DC_SRC}', interval='30s')
+    with ExitStack() as stack:
+        stack.enter_context(marked.running())
+        stack.enter_context(both.running())
+        got = marked.tcp(fresh('ai.test'))
+        report.check('路由正常时固定类从主线一出去', got == R1_WAN, where(got))
+        got = both.tcp(fresh('ai.test'))
+        report.check('属组和 fwmark 一起写：固定类从主线一出去', got == R1_WAN, where(got))
+        got = both.udp(fresh('ai.test'))
+        report.check('属组和 fwmark 一起写：固定类 UDP 从主线一出去', got == R1_WAN, where(got))
+
+        drops, refused = guard_drops(), marked.status()['counters']['route_refused']
+        run('ip', 'route', 'flush', 'table', '101')
+        wait(lambda: not marked.route()['ok'], 3, '发现去向不对')
+        got_tcp, got_udp = marked.tcp(fresh('ai.test'), timeout=5), marked.udp(fresh('ai.test'), timeout=2)
+        report.check('路由表 101 被清空后，固定类 TCP 和 UDP 都被拒绝', got_tcp is None and got_udp is None, f'{where(got_tcp)} / {where(got_udp)}')
+        report.check('拒绝发生在发包之前：tunnel_guard 没有丢过包', guard_drops() == drops and marked.status()['counters']['route_refused'] > refused,
+                     f'tunnel_guard 丢弃的包数 {drops} → {guard_drops()}，route_refused {refused} → {marked.status()["counters"]["route_refused"]}')
+        tunnel_routes('wgt1', '10.7.0.1', '101')
+        wait(lambda: marked.route()['ok'], 3, '发现去向恢复')
+        got = marked.tcp(fresh('ai.test'))
+        report.check('路由恢复后固定类重新从主线一出去', got == R1_WAN, where(got))
+
+        # ---- 核对不到的情况：防火墙的打标规则整个没了。路由表没变，所以核对仍然通过；
+        # 只按属组引流的流量不再被打标，按默认路由出去。套接字自己带着标记（fwmark）的不受影响。
+        run('nft', 'delete', 'table', 'inet', 'steer')
+        got = marked.tcp(fresh('ai.test'), timeout=5)
+        report.note('局限：防火墙的打标规则被整个清掉时，只按属组引流的固定类的去向（去向核对看的是路由表，看不到防火墙规则）', where(got))
+        got = both.tcp(fresh('ai.test'), timeout=5)
+        report.check('同样的情况下，属组和 fwmark 一起写的实例仍从主线一出去', got == R1_WAN, where(got))
+        # 防火墙每个包先用连接标记覆盖包标记（单写 fwmark 会失效的那种写法）：属组规则会把标记补回来。
+        load_dc_rules(clobber=True)
+        got = both.tcp(fresh('ai.test'), timeout=5)
+        report.check('防火墙覆盖包标记时，属组和 fwmark 一起写的实例同样从主线一出去', got == R1_WAN, where(got))
+        load_dc_rules()
+        wait(lambda: marked.tcp(fresh('ai.test')) == R1_WAN, 10, '打标规则恢复')
+
+    # ================================================================== 三（丙）端口规则和协议规则
+    report.section('三、端口规则、协议规则和 UDP 改判')
+    extra = ('  - {name: closed, policy: reject, rules: ["tcp:8443"]}\n'
+             '  - {name: signal, policy: pinned, rules: ["protocol:stun", "port:3478", "port:53"]}\n')
+    ports = make('ln1p', f'{HOST}:1096', f'gid: {GID1}, stats_interface: wgt1, expect_interface: wgt1, route_mark: 0x101',
+                 f'local_addr: {DC_SRC}', classes=extra)
+    with ports.running():
+        ports.pressure(1)
+        got = ports.udp(WEB)
+        report.check('压力为 1 时，普通的 UDP 数据报从备线副 IP 出去', got == DC_ALT, where(got))
+        got = ports.udp(WEB, payload=STUN_BINDING)
+        report.check('同一个目标和端口，发的是 STUN 请求时从主线一出去（protocol:stun）', got == R1_WAN, where(got))
+        got = ports.udp(WEB, port=3478)
+        report.check('发往 3478 端口的 UDP 从主线一出去（port:3478）', got == R1_WAN, where(got))
+        before = dns_forwarded('r1')
+        with UDPAssociation(ports.proxy) as association:
+            reply = association.exchange(WEB, 53, DNS_QUERY)
+        report.check('客户端自己发的 DNS 查询从主线一出去（port:53）', reply is not None and reply[:2] == DNS_QUERY[:2] and dns_forwarded('r1') > before,
+                     f'主线一转发的 DNS 包 {before} → {dns_forwarded("r1")}')
+        got = ports.tcp(WEB)
+        report.check('没有规则命中的 TCP 仍从备线副 IP 出去', got == DC_ALT, where(got))
+        got = ports.tcp(WEB, port=8443, timeout=3)
+        report.check('tcp:8443 归到拒绝类：连接被拒绝', got is None, where(got))
+
+        # 同一个 UDP 关联、同一个目标：先发普通数据报（走备线），再发 STUN 请求。
+        with UDPAssociation(ports.proxy) as association:
+            first = association.whoami(WEB)
+            second = association.whoami(WEB, payload=STUN_BINDING)
+            third = association.whoami(WEB)
+        report.check('已经走备线的 UDP 流上出现 STUN 请求时，整条流改到主线，之后不再回到备线',
+                     (first, second, third) == (DC_ALT, R1_WAN, R1_WAN), f'{where(first)} → {where(second)} → {where(third)}')
+        report.check('改判次数记在 udp_reroutes 里', ports.status()['counters']['udp_reroutes'] >= 1, ports.status()['counters']['udp_reroutes'])
+        ports.pressure(0)
 
 
 def main():

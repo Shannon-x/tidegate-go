@@ -174,13 +174,25 @@ func (cf *Classifier) Classify(domain string, ip netip.Addr) *Class {
 	return cl
 }
 
-// Lookup 给出目标所属的类，以及用于粘性分桶的站点标识。
+// Lookup 只按域名和 IP 分类，不看端口和协议。
+func (cf *Classifier) Lookup(domain string, ip netip.Addr) (*Class, string) {
+	return cf.LookupTarget(Target{Domain: domain, IP: ip})
+}
+
+// LookupTarget 给出目标所属的类，以及用于粘性分桶的站点标识。
 //
 // 站点标识决定哪些连接必须从同一个出口出去。命中上游服务列表的域名用列表名做标识，
 // 所以 youtube.com、googlevideo.com、ytimg.com 会一起留在主线或一起切到备线，
 // 不会出现页面走一个出口、视频走另一个出口的情况。其余域名用可注册域名做标识。
-func (cf *Classifier) Lookup(domain string, ip netip.Addr) (*Class, string) {
+//
+// 一个类里的规则是“或”的关系：域名、IP、端口、协议，任何一条命中就归这个类。类与类之间
+// 按配置里的先后，先命中的生效。类里的 exclude: 规则命中时，这个目标不归这个类。
+func (cf *Classifier) LookupTarget(t Target) (*Class, string) {
+	domain, ip := t.Domain, t.IP
 	for _, cl := range cf.classes {
+		if cl.set.exclude != nil && cl.set.exclude.MatchService(t) {
+			continue
+		}
 		if domain != "" {
 			if g, ok := cl.set.LookupDomain(domain); ok {
 				if g != 0 {
@@ -190,6 +202,9 @@ func (cf *Classifier) Lookup(domain string, ip netip.Addr) (*Class, string) {
 			}
 		}
 		if ip.IsValid() && cl.set.MatchIP(ip) {
+			return cl, SiteKey(domain, ip)
+		}
+		if cl.set.MatchService(t) && !cl.set.excludes(t) {
 			return cl, SiteKey(domain, ip)
 		}
 	}

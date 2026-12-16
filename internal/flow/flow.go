@@ -176,6 +176,21 @@ func (r *Registry) Evict(p float64, minBps int64, minAge time.Duration, max int,
 	return len(victims), sum
 }
 
+// KillWhere 让所有满足条件的流重新选路，返回条数。
+func (r *Registry) KillWhere(match func(*Flow) bool) int {
+	var victims []*Flow
+	r.each(func(f *Flow) {
+		if f.Kill != nil && match(f) {
+			victims = append(victims, f)
+		}
+	})
+	// 在锁外调用：Kill 会关闭连接，连接的收尾流程要回来注销自己。
+	for _, f := range victims {
+		f.Kill()
+	}
+	return len(victims)
+}
+
 // Top 返回速率最高的 n 条流的快照，用于状态页。
 type Snapshot struct {
 	Dest   string  `json:"dest"`

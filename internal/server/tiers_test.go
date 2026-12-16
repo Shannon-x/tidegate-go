@@ -73,7 +73,7 @@ func TestPriorityTiersShedLowestFirst(t *testing.T) {
 	if c := byName["pinned"]; c.Priority != 0 || c.Shed != nil || c.Evict != nil {
 		t.Errorf("固定类不应带优先级和卸载区间：%+v", c)
 	}
-	if r := e.srv.Explain("git.work.test"); r.Class != "work" || r.Priority != 80 || r.ShedAt < 0.75 {
+	if r := mustExplain(t, e.srv, "git.work.test"); r.Class != "work" || r.Priority != 80 || r.ShedAt < 0.75 {
 		t.Errorf("classify 结果不对：%+v", r)
 	}
 }
