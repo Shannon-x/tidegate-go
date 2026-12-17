@@ -324,7 +324,7 @@ func (a *assoc) reviewLocked(uf *udpFlow, payload []byte) (_ *udpFlow, held [][]
 	if uf.proto&rules.STUN == 0 && sniff.STUN(payload) {
 		proto := uf.proto | rules.STUN
 		cl, site := s.cls.Load().LookupTarget(s.udpTarget(uf.dest, uf.sniffed, proto))
-		_, onResi, _, ok := s.route(cl, rules.Bucket(site))
+		_, onResi, _, ok, _ := s.route(cl, rules.Bucket(site), true)
 		switch {
 		case !ok:
 			s.rejected.Add(1)
@@ -403,7 +403,7 @@ func (a *assoc) finishReviewLocked(uf *udpFlow, host string, current bool) (_ *u
 		s.quicDrops.Add(1)
 		return uf, nil, false
 	}
-	_, onResi, _, ok := s.route(cl, rules.Bucket(site))
+	_, onResi, _, ok, _ := s.route(cl, rules.Bucket(site), true)
 	if !ok {
 		s.rejected.Add(1)
 		return uf, nil, false
@@ -516,12 +516,13 @@ func (a *assoc) newFlowLocked(key string, dest socks5.Dest, sniffed string, quic
 		return uf
 	}
 	bucket := rules.Bucket(site)
-	ex, onResi, shed, ok := s.route(cl, bucket)
+	ex, onResi, shed, ok, why := s.route(cl, bucket, true)
 	if !ok {
 		s.rejected.Add(1)
 		uf.setDrop()
 		return uf
 	}
+	s.noteConn(why)
 	if dest.Host == "" {
 		// 目标地址已经确定：在创建任何状态之前先确认这个出口能把数据报送到那里。
 		target := netip.AddrPortFrom(dest.IP, dest.Port)

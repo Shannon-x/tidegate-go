@@ -48,6 +48,9 @@ type Registry struct {
 	shards [shardCount]shard
 	nextID atomic.Uint64
 	count  atomic.Int64
+	// 主线出口上的 TCP 连接数和 UDP 流数。
+	resiTCP atomic.Int64
+	resiUDP atomic.Int64
 
 	lastSample time.Time
 }
@@ -71,7 +74,25 @@ func (r *Registry) Add(f *Flow) {
 	s.m[f.ID] = f
 	s.mu.Unlock()
 	r.count.Add(1)
+	r.resiCounter(f).Add(1)
 }
+
+var discard atomic.Int64
+
+// resiCounter 返回这条流该记在哪个计数器上；不在主线出口上的流不计。
+func (r *Registry) resiCounter(f *Flow) *atomic.Int64 {
+	switch {
+	case !f.OnResi:
+		return &discard
+	case f.UDP:
+		return &r.resiUDP
+	default:
+		return &r.resiTCP
+	}
+}
+
+// ResiConns 返回主线出口上的 TCP 连接数和 UDP 流数。
+func (r *Registry) ResiConns() (tcp, udp int64) { return r.resiTCP.Load(), r.resiUDP.Load() }
 
 // Remove 注销一条流。
 func (r *Registry) Remove(f *Flow) {
@@ -80,6 +101,7 @@ func (r *Registry) Remove(f *Flow) {
 	if _, ok := s.m[f.ID]; ok {
 		delete(s.m, f.ID)
 		r.count.Add(-1)
+		r.resiCounter(f).Add(-1)
 	}
 	s.mu.Unlock()
 }
@@ -145,6 +167,18 @@ func (r *Registry) ReturnBps(to float64) int64 {
 		}
 	})
 	return sum
+}
+
+// ReturnConns 估算压力值降到 to 时，会有多少条连接回到主线：目前在备线出口上、按新的
+// 压力值属于主线的弹性连接数。已建立的连接不会被搬回来，但这些站点之后的新连接会。
+func (r *Registry) ReturnConns(to float64, udp bool) int {
+	n := 0
+	r.each(func(f *Flow) {
+		if !f.OnResi && (udp || !f.UDP) && f.Class.Policy == rules.Elastic && f.Bucket < f.Class.Fraction(to) {
+			n++
+		}
+	})
+	return n
 }
 
 // Evict 在压力值升到 p 之后，找出仍留在主线、但按新压力值应该走备线的弹性流，

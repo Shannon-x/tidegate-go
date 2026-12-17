@@ -27,11 +27,27 @@ type ClassifyResult struct {
 	Exit         string  `json:"exit"`
 	// ShedAt 是这个站点开始被卸载到备线的压力值；固定类为 -1。
 	ShedAt float64 `json:"shed_at"`
+	// ConnLimited 表示按分类和压力值本该走主线，只是此刻连接数到了上限，新连接改走备线。
+	ConnLimited bool `json:"conn_limited,omitempty"`
 }
 
 // Explain 返回目标在当前压力值下的分类和出口。spec 的写法见 ParseTarget。
 func (s *Server) Explain(spec string, proto rules.Proto) (ClassifyResult, error) {
-	return ExplainWith(s.cls.Load(), spec, proto, s.Pressure(), s.resi.Name, s.dc.Name)
+	cf := s.cls.Load()
+	r, err := ExplainWith(cf, spec, proto, s.Pressure(), s.resi.Name, s.dc.Name)
+	if err != nil || r.Exit != s.resi.Name {
+		return r, err
+	}
+	// 和 route() 同样的判断：连接数到了这一类的阈值，新连接就不再走主线。
+	t, _ := ParseTarget(spec)
+	t.Proto = proto
+	cl, _ := cf.LookupTarget(t)
+	if limited := t.Net != rules.UDP || s.conn.countUDP; limited {
+		if th := s.connThreshold(cl); th > 0 && s.connOver(th) {
+			r.Exit, r.ConnLimited = s.dc.Name, true
+		}
+	}
+	return r, nil
 }
 
 // ParseTarget 解析命令行和管理接口里的目标写法：
@@ -128,6 +144,11 @@ func (s *Server) ServeAdmin(ctx context.Context, reload func() error) error {
 		writeJSON(w, map[string]any{"status": s.Snapshot(), "recent_events": ev, "top_flows": s.TopFlows(10)})
 	})
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Events()) })
+	// 这个实例自己在主线出口上的连接数。同一台主线机器上的其他实例用它来合计（connections.peers）。
+	mux.HandleFunc("GET /conns", func(w http.ResponseWriter, r *http.Request) {
+		tcp, udp := s.reg.ResiConns()
+		writeJSON(w, connsReply{TCP: tcp + s.conn.dialing.Load(), UDP: udp})
+	})
 	mux.HandleFunc("GET /flows", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		if n <= 0 || n > 1000 {
@@ -259,6 +280,13 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	c("tidegate_quic_drops_total", "QUIC flows without a domain that were dropped.", st.Counters.QUICDrops)
 	c("tidegate_route_refused_total", "Connections not attempted because the route check failed.", st.Counters.RouteRefused)
 	c("tidegate_udp_reroutes_total", "UDP flows moved to the residential exit because a new session on them required it.", st.Counters.UDPReroutes)
+	g("tidegate_conns", "Connections counted against connections.limit: this instance plus its peers.", float64(st.Conns.Total))
+	g("tidegate_conns_own_tcp", "TCP connections of this instance on the residential exit, including those being dialed.", float64(st.Conns.TCP))
+	g("tidegate_conns_own_udp", "UDP flows of this instance on the residential exit.", float64(st.Conns.UDP))
+	g("tidegate_conns_peers", "Connections reported by peer instances.", float64(st.Conns.Peers))
+	g("tidegate_conn_limit", "Configured connections.limit (0 when not set).", float64(st.Conns.Limit))
+	c("tidegate_conn_shed_total", "Elastic connections sent to the datacenter exit because the connection count reached shed_all.", st.Counters.ConnShed)
+	c("tidegate_conn_overflow_total", "Pinned connections with overflow enabled sent to the datacenter exit because the connection count reached overflow.", st.Counters.ConnOverflow)
 
 	fmt.Fprintf(&b, "# HELP tidegate_exit_route_ok 1 if traffic of the exit leaves through its expect_interface (always 1 when not configured).\n# TYPE tidegate_exit_route_ok gauge\n")
 	for _, rt := range st.Routes {

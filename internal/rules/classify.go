@@ -42,7 +42,9 @@ type Class struct {
 	Priority int
 	// NoEvict 为真时，这一类已经建立的连接不会因为压力升高被断开重选。
 	NoEvict bool
-	set     *Set
+	// Overflow 只对固定类有意义：主线的连接数顶到上限时，新连接允许改走备线。
+	Overflow bool
+	set      *Set
 }
 
 // Fraction 返回在压力值 p 下，这一类流量留在主线的比例（0 到 1）。
@@ -128,6 +130,7 @@ func Build(cfg *config.Config) (*Classifier, error) {
 			cl.Priority = cc.Priority
 			cl.NoEvict = !config.Bool(cc.Evict, true)
 		}
+		cl.Overflow = cl.Policy == Pinned && cc.Overflow
 		return cl
 	}
 	for i, cc := range cfg.Classes {
