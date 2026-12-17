@@ -16,6 +16,11 @@
       看 tidegate 是否在发包之前就拒绝，以及没有这项设置时流量会去哪里。
       另外在真实的选路和防火墙规则下过一遍端口规则、协议规则和 UDP 的改判。
 
+  四、连接数上限（connections）
+      主线三的对端用 nft 的连接计数模拟“整台机器最多 50 条同时连接，超过就丢握手包”的线路。
+      先看不设上限时顶到头是什么样，再看设了 connections.limit 之后各级怎样让位，
+      以及同一台主线机器上的两个实例怎样合起来算。
+
 “互联网”上的测试服务器回报它看到的来源地址，由此判断每条连接实际走了哪个出口。
 隧道用 veth 代替（沙箱里没有 WireGuard 模块），策略路由和防火墙规则与实际机器上是同一套机制。
 
@@ -336,7 +341,7 @@ class Instance:
     """一个 tidegate 实例。resi、dc 是 YAML 的行内映射，写出口的引流方式。"""
     next_admin = 9190
 
-    def __init__(self, tidegate, work, name, listen, resi, dc, classes='', interval='1s'):
+    def __init__(self, tidegate, work, name, listen, resi, dc, classes='', interval='1s', control='', extra=''):
         self.tidegate, self.name = tidegate, name
         # 状态页的时间要等第一轮控制循环才有；探测间隔调长的实例只等管理接口起来。
         self.slow = interval != '1s'
@@ -362,7 +367,7 @@ probe:
   down_after: 3
 control:
   capacity_mbps: 100
-''')
+{control}{extra}''')
         os.chmod(self.config, 0o644)
 
     @contextmanager
@@ -414,6 +419,16 @@ control:
         s, _ = socks_open(self.proxy, 1, host, port)
         s.sendall(b'GET /')
         return s
+
+    def conns(self):
+        """状态页里连接数上限的一栏。"""
+        return self.status()['conns']
+
+    def timed_tcp(self, host, **kw):
+        """和 tcp 一样，另外返回这条连接从发起到拿到结果用了几秒。"""
+        started = time.monotonic()
+        got = self.tcp(host, **kw)
+        return got, time.monotonic() - started
 
 
 class Report:
@@ -718,6 +733,7 @@ def inner(args):
         tunnel_routes('wgt3', '10.60.0.26', '201')
 
     part_three(report, make, fresh)
+    part_four(report, make, fresh)
 
     (work / 'results.json').write_text(json.dumps(report.rows, ensure_ascii=False, indent=1))
     total = sum(1 for row in report.rows if row['ok'] is not None)
@@ -933,6 +949,222 @@ def part_three(report, make, fresh):
                      (first, second, third) == (DC_ALT, R1_WAN, R1_WAN), f'{where(first)} → {where(second)} → {where(third)}')
         report.check('改判次数记在 udp_reroutes 里', ports.status()['counters']['udp_reroutes'] >= 1, ports.status()['counters']['udp_reroutes'])
         ports.pressure(0)
+
+
+# 主线三的对端上模拟线路的连接数上限：从隧道进来的 TCP 连接同时超过 CAP 条时，新连接的握手包被丢掉。
+CAP = 50
+NFT_CAPACITY = '''
+table ip capacity {
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    iifname "wg" tcp flags & (syn | ack) == syn ct count over %d counter drop
+  }
+}
+''' % CAP
+
+
+def capacity_drops():
+    """主线三的对端因为连接数超限丢掉的握手包数。"""
+    out = run(*nsx('r3', 'nft', 'list', 'chain', 'ip', 'capacity', 'forward')).stdout
+    return int(out.split('packets')[1].split()[0])
+
+
+class Holder:
+    """在一个实例上保持若干条长连接，模拟占着名额不放的连接。"""
+
+    def __init__(self, instance, fresh):
+        self.instance, self.fresh, self.socks = instance, fresh, {}
+
+    def to(self, count, suffix='ai.test'):
+        """把 suffix 这一类站点上保持的连接调整到 count 条。"""
+        held = self.socks.setdefault(suffix, [])
+        while len(held) < count:
+            held.append(self.instance.hold(self.fresh(suffix)))
+        while len(held) > count:
+            held.pop().close()
+
+    def close(self):
+        for held in self.socks.values():
+            for s in held:
+                s.close()
+        self.socks = {}
+
+    def settle(self, primary, seconds=8):
+        """等主线出口上的连接数变成 primary 条（连接是先回复再拨号的，要等它们真的拨出去）。"""
+        wait(lambda: self.instance.conns()['tcp'] == primary, seconds, f'{self.instance.name} 主线上有 {primary} 条连接')
+
+
+def part_four(report, make, fresh):
+    """连接数上限：线路按整台机器限制同时连接数时，分级让位。"""
+    report.section('四、连接数上限：不设 connections.limit 时顶到线路的上限')
+    loaded = subprocess.run(nsx('r3', 'nft', '-f', '-'), input=NFT_CAPACITY, text=True, capture_output=True)
+    if loaded.returncode:
+        raise RuntimeError('主线侧连接数规则装载失败：' + loaded.stderr)
+    line = f'local_addr: {R3_SRC}, stats_interface: wgt3, expect_interface: wgt3'
+    classes = ('  - {name: soft, policy: pinned, overflow: true, rules: ["soft.test"]}\n'
+               '  - {name: bulk, policy: elastic, priority: 10, rules: ["bulk.test"]}\n')
+    # 探测间隔放到 30 秒：这一段要看的是“没有任何反应时”新连接的遭遇，不让探测丢包把压力值调上去。
+    unlimited = make('ln3u', f'{HOST}:1097', line, 'ipv6: false', classes=classes, interval='30s')
+    with unlimited.running():
+        holder = Holder(unlimited, fresh)
+        holder.to(CAP)
+        holder.settle(CAP, 12)
+        report.check(f'线路的上限是 {CAP} 条：{CAP} 条固定类长连接都从主线三出去了', unlimited.conns()['tcp'] == CAP and unlimited.conns()['limit'] == 0,
+                     f'主线上 {unlimited.conns()["tcp"]} 条；没有配置上限时状态页照样显示连接数')
+        before = capacity_drops()
+        got, took = unlimited.timed_tcp(fresh('web.test'), timeout=8)
+        report.check('再来一条普通站点的连接：握手包被线路丢掉，卡到拨号超时（2 秒）才改走备线', got == DC_MAIN and took > 1.5,
+                     f'{where(got)}，用了 {took:.1f} 秒')
+        got, took = unlimited.timed_tcp(fresh('ai.test'), timeout=8)
+        report.check('再来一条固定类的连接：连不上', got is None, f'{where(got)}，用了 {took:.1f} 秒')
+        report.check('主线三的对端确实丢了握手包', capacity_drops() > before, f'{before} → {capacity_drops()}')
+        holder.close()
+
+    # ================================================================== 四（乙）分级让位
+    report.section('四、连接数上限：connections.limit 设为 40（比线路的 50 留出余量）')
+    # 让控制循环在测试里动得快一些；比例用默认值：enter 32 条、exit 26 条、shed_all 36 条、overflow 38 条。
+    quick = ('  trip_after: 2s\n  raise_cooldown: 2s\n  clear_after: 3s\n  lower_cooldown: 1s\n  lower_step: 0.25\n'
+             '  backoff_initial: 3s\n  backoff_max: 6s\n')
+    limited = make('ln3c', f'{HOST}:1098', line, 'ipv6: false', classes=classes, control=quick,
+                   extra='connections:\n  limit: 40\n')
+    done = limited.check()
+    report.check('check 列出各级对应的连接条数', done.returncode == 0 and all(f'{n} 条' in done.stdout for n in (32, 36, 38)),
+                 ' / '.join(' '.join(line.split()) for line in done.stdout.splitlines() if '条（' in line)[:400])
+    with limited.running():
+        holder = Holder(limited, fresh)
+        drops = capacity_drops()
+
+        def probe():
+            """四类站点各来一条新连接：不可溢出的固定类、可溢出的固定类、普通站点、下载类。"""
+            got = []
+            for suffix in ('ai.test', 'soft.test', 'web.test', 'bulk.test'):
+                ip, took = limited.timed_tcp(fresh(suffix), timeout=6)
+                got.append((ip, took))
+            return got
+
+        def show(got):
+            return ' / '.join(f'{where(ip)} {took:.2f}s' for ip, took in got)
+
+        def quick_enough(got):
+            return all(took < 1 for _, took in got)
+
+        # ---- 低于 enter
+        holder.to(30)
+        holder.settle(30)
+        got = probe()
+        report.check('占用 30 条（低于 enter）：四类站点的新连接都从主线三出去', [ip for ip, _ in got] == [R3_WAN] * 4, show(got))
+        report.check('这时状态页的级别是 ok，压力值是 0', limited.conns()['level'] == 'ok' and limited.status()['pressure'] == 0,
+                     f'{limited.conns()["level"]}，压力 {limited.status()["pressure"]}')
+
+        # ---- enter：22 条固定类加 11 条下载类，共 33 条。控制循环按优先级让位，下载类最先。
+        holder.to(22)
+        holder.settle(22)  # 等断开的那几条从计数里退出再开新的，否则两头叠在一起会先碰到 shed_all
+        holder.to(11, 'bulk.test')
+        holder.settle(33)
+        wait(lambda: limited.status()['pressure'] >= 0.5, 20, '压力值升到 0.5')
+        raises = [e for e in limited.status_events() if e['kind'] == 'raise']
+        report.check('占用 33 条（到了 enter）：控制循环按步上调压力值，原因记为 conns',
+                     raises and all(e.get('cause') == 'conns' for e in raises),
+                     '；'.join(f'{e["from"]:.1f}→{e["to"]:.1f} {e.get("cause")}' for e in raises))
+        report.check('级别变化记在事件里', any(e['kind'] == 'conn-level' and e.get('cause') == 'enter' for e in limited.status_events()),
+                     [f'{e.get("cause")} {e.get("detail")}' for e in limited.status_events() if e['kind'] == 'conn-level'])
+        report.check('已有的连接一条没动', limited.conns()['tcp'] == 33 and limited.status()['counters']['evicted'] == 0,
+                     f'主线上 {limited.conns()["tcp"]} 条，驱逐 {limited.status()["counters"]["evicted"]} 条')
+        got_bulk, _ = limited.timed_tcp(fresh('bulk.test'))
+        got_soft, _ = limited.timed_tcp(fresh('soft.test'))
+        report.check('压力值过半后，下载类的新连接从备线出去，可溢出的固定类仍从主线三出去', (got_bulk, got_soft) == (DC_MAIN, R3_WAN),
+                     f'{where(got_bulk)} / {where(got_soft)}')
+        # 下载类的连接自然更替：旧的断开、新的建立，新的这时都走备线，主线上的连接数随之回落。
+        holder.to(0, 'bulk.test')
+        holder.to(11, 'bulk.test')
+        holder.settle(22)
+        report.check('下载类的连接更替一轮之后，主线上的连接数从 33 条降到 22 条', limited.conns()['tcp'] == 22, limited.conns()['tcp'])
+        wait(lambda: limited.status().get('blocked') == 'conns', 30, '回切被连接数余量拦下')
+        held_at = limited.status()['pressure']
+        time.sleep(4)
+        report.check('连接数降到 exit 以下后压力值回落，但停在“下载类回来又会顶上去”的那一级，不再往下降',
+                     limited.status().get('blocked') == 'conns' and limited.status()['pressure'] == held_at and 0 < held_at < 1,
+                     f'压力停在 {held_at:.2f}，blocked={limited.status().get("blocked")}')
+
+        # ---- shed_all
+        holder.to(36)
+        holder.settle(36)
+        got = probe()
+        report.check('占用 36 条（到了 shed_all）：普通站点和下载类的新连接都从备线出去，两种固定类仍从主线三出去',
+                     [ip for ip, _ in got] == [R3_WAN, R3_WAN, DC_MAIN, DC_MAIN] and quick_enough(got), show(got))
+        wait(lambda: limited.status()['pressure'] == 1, 4, '压力值升到 1')
+        report.check('控制循环随即把压力值升到 1，级别是 shed_all', limited.conns()['level'] == 'shed_all', limited.conns()['level'])
+
+        # ---- overflow
+        holder.to(38)
+        holder.settle(38)
+        got = probe()
+        report.check('占用 38 条（到了 overflow）：可溢出的固定类的新连接也从备线出去，不可溢出的固定类仍从主线三出去',
+                     [ip for ip, _ in got] == [R3_WAN, DC_MAIN, DC_MAIN, DC_MAIN] and quick_enough(got), show(got))
+        # 级别是控制循环每秒看一次记下来的；数据面不等它，上面的新连接已经改道了。
+        wait(lambda: limited.conns()['level'] == 'overflow' and limited.status_events()[-1].get('cause') == 'overflow', 4, '事件里记下 overflow')
+        counters = limited.status()['counters']
+        report.check('溢出的固定类连接记在 conn_overflow 里', counters['conn_overflow'] >= 1,
+                     f'conn_overflow={counters["conn_overflow"]}，conn_shed={counters["conn_shed"]}')
+        answer = limited.admin('/classify?host=' + fresh('soft.test'))
+        report.check('classify 这时说明可溢出的固定类因为连接数改走备线', answer['exit'] == 'dc' and answer.get('conn_limited') is True, answer)
+
+        # ---- 超过 limit
+        holder.to(45)
+        holder.settle(45)
+        got = probe()
+        report.check('占用 45 条（超过 limit，还没到线路的 50 条）：不可溢出的固定类照样从主线三出去，而且不卡',
+                     [ip for ip, _ in got] == [R3_WAN, DC_MAIN, DC_MAIN, DC_MAIN] and quick_enough(got), show(got))
+        report.check('整个过程中主线三的对端没有丢过一个握手包', capacity_drops() == drops, f'{drops} → {capacity_drops()}')
+
+        # ---- 回落
+        holder.close()
+        holder.settle(0)
+        wait(lambda: limited.status()['pressure'] == 0, 40, '压力值回到 0')
+        got = probe()
+        report.check('连接都断开后压力值逐步回到 0，四类站点的新连接重新从主线三出去', [ip for ip, _ in got] == [R3_WAN] * 4, show(got))
+        kinds = [e.get('cause') for e in limited.status_events() if e['kind'] == 'conn-level']
+        first_seen = [kinds.index(k) if k in kinds else -1 for k in ('enter', 'shed_all', 'overflow')]
+        report.check('事件里先后记着 enter、shed_all、overflow，最后回到 ok',
+                     -1 not in first_seen and first_seen == sorted(first_seen) and kinds[-1] == 'ok', kinds)
+
+    # ================================================================== 四（丙）同一台主线机器上的两个实例
+    report.section('四、连接数上限：同一台主线机器上的两个实例合起来算')
+    port_a, port_b = Instance.next_admin, Instance.next_admin + 1
+    peers = 'connections:\n  limit: 40\n  peers: ["%s:%d"]\n'
+    first = make('ln3a', f'{HOST}:1099', line, 'ipv6: false', classes=classes, control=quick, extra=peers % (HOST, port_b))
+    second = make('ln3b', f'{HOST}:1100', line, 'ipv6: false', classes=classes, control=quick, extra=peers % (HOST, port_a))
+    assert (first.admin_port, second.admin_port) == (port_a, port_b)
+    with first.running(), second.running():
+        drops = capacity_drops()
+        holder_a, holder_b = Holder(first, fresh), Holder(second, fresh)
+        holder_a.to(20)
+        holder_b.to(10)
+        holder_a.settle(20)
+        holder_b.settle(10)
+        wait(lambda: first.conns()['total'] == 30 and second.conns()['total'] == 30, 6, '两个实例互相查到对方的连接数')
+        got_a, got_b = first.tcp(fresh('web.test')), second.tcp(fresh('web.test'))
+        report.check('甲 20 条、乙 10 条，合计 30 条（低于 enter）：两个实例的普通站点都从主线三出去', (got_a, got_b) == (R3_WAN, R3_WAN),
+                     f'{where(got_a)} / {where(got_b)}；甲看到的合计 {first.conns()["total"]}，其中对方 {first.conns()["peers"]}')
+        holder_b.to(16)
+        holder_b.settle(16)
+        wait(lambda: first.conns()['total'] == 36 and second.conns()['total'] == 36, 6, '合计到 36 条')
+        got_a, got_b = first.timed_tcp(fresh('web.test')), second.timed_tcp(fresh('web.test'))
+        report.check('乙涨到 16 条，合计 36 条（到了 shed_all）：甲自己只有 20 条，普通站点的新连接也改走备线',
+                     (got_a[0], got_b[0]) == (DC_MAIN, DC_MAIN) and got_a[1] < 1 and got_b[1] < 1,
+                     f'{where(got_a[0])} {got_a[1]:.2f}s / {where(got_b[0])} {got_b[1]:.2f}s；甲的级别 {first.conns()["level"]}')
+        holder_b.to(18)
+        holder_b.settle(18)
+        wait(lambda: first.conns()['total'] == 38, 6, '合计到 38 条')
+        got_soft, got_hard = first.tcp(fresh('soft.test')), first.tcp(fresh('ai.test'))
+        report.check('合计 38 条（到了 overflow）：甲上可溢出的固定类改走备线，不可溢出的仍从主线三出去', (got_soft, got_hard) == (DC_MAIN, R3_WAN),
+                     f'{where(got_soft)} / {where(got_hard)}')
+        report.check('这一段主线三的对端同样没有丢过握手包', capacity_drops() == drops, f'{drops} → {capacity_drops()}')
+        holder_b.close()
+        wait(lambda: first.conns()['total'] == 20 and first.conns()['level'] == 'ok', 6, '乙的连接断开后合计回落')
+        report.check('乙的连接断开后，甲看到的合计回到 20 条，级别回到 ok', True, f'{first.conns()["total"]} 条，{first.conns()["level"]}')
+        holder_a.close()
+    run(*nsx('r3', 'nft', 'delete', 'table', 'ip', 'capacity'))
 
 
 def main():

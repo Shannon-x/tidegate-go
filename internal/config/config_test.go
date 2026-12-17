@@ -171,3 +171,74 @@ func TestValidateLeakGuards(t *testing.T) {
 		}
 	}
 }
+
+// 连接数上限的配置：默认比例、各项校验。
+func TestConnections(t *testing.T) {
+	c, err := load(t, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := c.Connections; n.Limit != 0 || n.Enter != 0.80 || n.Exit != 0.65 || n.ShedAll != 0.90 || n.Overflow != 0.95 || n.CountUDP {
+		t.Errorf("没写 connections 时应是不设上限加默认比例：%+v", n)
+	}
+	c, err = load(t, base+`
+admin: 127.0.0.1:9090
+connections:
+  limit: 1000
+  enter: 0.7
+  exit: 0.5
+  count_udp: true
+  peers: ["127.0.0.1:9091", "[::1]:9092"]
+  peer_token: 0123456789abcdef
+classes:
+  - {name: ai, policy: pinned, overflow: true, rules: [openai.com]}
+  - {name: verify, policy: pinned, rules: [example.com]}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := c.Connections; n.Limit != 1000 || n.Enter != 0.7 || n.Exit != 0.5 || n.ShedAll != 0.90 || n.Overflow != 0.95 ||
+		!n.CountUDP || len(n.Peers) != 2 || n.PeerToken != "0123456789abcdef" {
+		t.Errorf("connections = %+v", n)
+	}
+	if !c.Classes[0].Overflow || c.Classes[1].Overflow {
+		t.Error("overflow 没有按配置读取")
+	}
+
+	bad := map[string]struct{ body, wants string }{
+		"上限为负":                 {base + "connections: {limit: -1}\n", "limit"},
+		"exit 不低于 enter":       {base + "connections: {limit: 100, enter: 0.6, exit: 0.6}\n", "exit < enter"},
+		"shed_all 低于 enter":    {base + "connections: {limit: 100, enter: 0.95}\n", "enter <= shed_all"},
+		"overflow 低于 shed_all": {base + "connections: {limit: 100, shed_all: 0.97}\n", "shed_all <= overflow"},
+		"比例超过 1":               {base + "connections: {limit: 100, overflow: 1.2}\n", "overflow <= 1"},
+		"比例为负":                 {base + "connections: {limit: 100, exit: -0.1}\n", "0 < exit"},
+		"没设上限却写了比例也要合理":        {base + "connections: {enter: 0.5, exit: 0.9}\n", "exit < enter"},
+		"peers 缺端口":            {base + "connections: {limit: 100, peers: [127.0.0.1]}\n", "host:port"},
+		"peers 写了自己": {
+			base + "admin: 127.0.0.1:9090\nconnections: {limit: 100, peers: ['127.0.0.1:9090']}\n", "自己"},
+		"写了 peers 没设上限":  {base + "connections: {peers: ['127.0.0.1:9091']}\n", "connections.limit"},
+		"peer_token 带空白": {base + "connections: {limit: 100, peer_token: 'abc def'}\n", "peer_token"},
+		"弹性类写了 overflow": {
+			base + "classes:\n  - {name: a, policy: elastic, overflow: true, rules: [a.com]}\n", "overflow"},
+		"固定走备线的类写了 overflow": {
+			base + "classes:\n  - {name: a, policy: datacenter, overflow: true, rules: [a.com]}\n", "overflow"},
+		"字段写错": {base + "connections: {limt: 100}\n", "limt"},
+	}
+	for name, tc := range bad {
+		_, err := load(t, tc.body)
+		if err == nil || !strings.Contains(err.Error(), tc.wants) {
+			t.Errorf("%s：err = %v，应包含 %q", name, err, tc.wants)
+		}
+	}
+	good := map[string]string{
+		"只设上限":                   base + "connections: {limit: 1000}\n",
+		"三级合成一级":                 base + "connections: {limit: 1000, enter: 0.9, shed_all: 0.9, overflow: 0.9}\n",
+		"overflow 设为 1 等于不留余量":   base + "connections: {limit: 1000, overflow: 1}\n",
+		"没设上限时固定类可以先写上 overflow": base + "classes:\n  - {name: ai, policy: pinned, overflow: true, rules: [openai.com]}\n",
+	}
+	for name, body := range good {
+		if _, err := load(t, body); err != nil {
+			t.Errorf("%s：不应报错：%v", name, err)
+		}
+	}
+}

@@ -141,6 +141,8 @@ classes:
       - geosite:category-doh           # DoH 服务器
   - name: ai
     policy: pinned
+    # overflow: true                   # 主线的连接数顶到上限时（见下面的 connections），这一类的新连接允许改走备线。
+    #                                  # 代价是同一个账号可能同时从两个出口出去。不写就是任何时候都走主线
     rules:
       - geosite:category-ai-!cn        # OpenAI、Claude、Gemini、Grok、Perplexity、Copilot、Cursor 等
       - exclude:geosite:huggingface    # 大文件下载，归到下面的下载类
@@ -278,8 +280,33 @@ control:
   ceiling_ttl: 10m
   ceiling_margin: 0.9
 
+# ---------------------------------------------------------------- 连接数上限
+# 有些主线线路限制的不是带宽，而是整台机器同时能有多少条连接：超过之后新连接的握手包被丢掉，
+# 要等一两秒后的重传才连得上，而这时延迟和带宽看上去都还正常。遇到这种线路，把上限写在 limit 里，
+# tidegate 自己数主线出口上的连接，按“连接数 ÷ limit”分级让位。不写 limit 整段不起作用。
+#
+#   到 enter      算作拥塞：压力值按步上调，弹性类按优先级依次改走备线（和带宽拥塞时一样）
+#   到 shed_all   弹性类的新连接立刻全部改走备线，压力值直接升到 1
+#   到 overflow   固定类里写了 overflow: true 的，新连接也改走备线
+#   降到 exit     或更少，才开始回切
+#
+# 没写 overflow: true 的固定类任何时候都走主线，overflow 到 limit 之间的名额就是留给它们的。
+# 这里只决定新连接的去向：已经连上的连接不会因为连接数被断开，名额要等它们自己结束才腾出来。
+connections:
+  # limit: 950                   # 【按线路填写】线路允许的同时连接数。要比实际的上限低一些：不经过 tidegate
+  #                              # 的连接也占名额，tidegate 数不到它们。运行 tidegate check 可以看到各级是多少条
+  enter: 0.80
+  exit: 0.65
+  shed_all: 0.90
+  overflow: 0.95
+  count_udp: false               # 连接数里是否算上 UDP 流。线路只限 TCP 连接时保持 false
+  # 上限是按整台主线机器算的、这台主线机器上又接了几条线（每条线一个 tidegate 实例）时，
+  # 把其他实例的管理接口地址写在这里。各实例把大家的连接数加在一起和 limit 比，limit 都写整台机器的上限。
+  # peers: ["127.0.0.1:9092", "127.0.0.1:9093"]
+  # peer_token: ""               # 查询 peers 时带的令牌；不写就用自己的 admin_token
+
 # 驱逐：压力上调时，把仍在主线上、按新压力值该走备线的大流量连接断开，
-# 客户端重连后自动走备线。固定类流量永远不会被驱逐。
+# 客户端重连后自动走备线。固定类流量永远不会被驱逐。只因为连接数多而上调时不驱逐。
 evict:
   enabled: true
   min_rate_mbps: 1               # 只动速率不低于这个值的连接，聊天、网页这类小连接不受影响

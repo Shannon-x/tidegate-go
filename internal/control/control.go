@@ -34,6 +34,11 @@ type Params struct {
 
 	CeilingTTL    time.Duration
 	CeilingMargin float64
+
+	// 主线线路的同时连接数上限，0 表示没有这种限制。三个比例都是“连接数 ÷ ConnLimit”：
+	// 到 ConnEnter 算拥塞，降到 ConnExit 以下才算畅通，到 ConnShedAll 压力值直接升到 1。
+	ConnLimit                        int
+	ConnEnter, ConnExit, ConnShedAll float64
 }
 
 // Input 是一次决策的输入。
@@ -53,6 +58,10 @@ type Input struct {
 	ResiMbps float64
 	// ReturnMbps 估算压力值降到 to 时会回到主线的流量，可以为 nil。
 	ReturnMbps func(to float64) float64
+	// Conns 是主线线路上当前的连接数。和探测无关，Valid 为 false 时也照样有效。
+	Conns int
+	// ReturnConns 估算压力值降到 to 时会回到主线的连接数，可以为 nil。
+	ReturnConns func(to float64) int
 }
 
 type Verdict uint8
@@ -85,13 +94,14 @@ type Decision struct {
 	Prev     float64
 	Pressure float64
 	Verdict  Verdict
-	// Cause 说明判定为拥塞的原因：rtt / loss / util / down，其余情况为空。
+	// Cause 说明判定为拥塞的原因：rtt / loss / util / conns / down，其余情况为空。
 	Cause   string
 	Raised  bool
 	Lowered bool
 	// Flap 表示这次上调发生在刚回切之后，属于“回切过早”，已触发退避。
 	Flap bool
-	// Blocked 说明本来可以回切但被拦下的原因：headroom（余量不足）或 backoff（退避期内）。
+	// Blocked 说明本来可以回切但被拦下的原因：headroom（带宽余量不足）、conns（连接数余量不足）
+	// 或 backoff（退避期内）。
 	Blocked string
 }
 
@@ -160,14 +170,28 @@ func (c *Controller) State() State {
 
 func clamp01(x float64) float64 { return math.Max(0, math.Min(1, x)) }
 
+// connUtil 返回连接数占上限的比例；没有配置上限时返回 -1。
+func (c *Controller) connUtil(in Input) float64 {
+	if c.p.ConnLimit <= 0 {
+		return -1
+	}
+	return float64(in.Conns) / float64(c.p.ConnLimit)
+}
+
 func (c *Controller) verdict(in Input) (Verdict, string, bool) {
+	p := c.p
+	cu := c.connUtil(in)
+	connHigh := cu >= 0 && cu >= p.ConnEnter
 	if !in.Valid {
+		// 探测样本还不够，延迟和丢包说不准；连接数是自己数出来的，不受影响。
+		if connHigh {
+			return Congested, "conns", false
+		}
 		return Unknown, "", false
 	}
 	if in.Down {
 		return Down, "down", true
 	}
-	p := c.p
 	utilOn := p.CapacityMbps > 0 && in.Util >= 0
 	severe := in.RTTInflMs >= 2*p.RTTEnterMs || in.Loss >= 2*p.LossEnter
 	switch {
@@ -177,8 +201,11 @@ func (c *Controller) verdict(in Input) (Verdict, string, bool) {
 		return Congested, "loss", severe
 	case utilOn && in.Util >= p.UtilEnter:
 		return Congested, "util", severe
+	case connHigh:
+		return Congested, "conns", severe
 	}
-	if in.RTTInflMs <= p.RTTExitMs && in.Loss <= p.LossExit && (!utilOn || in.Util <= p.UtilExit) {
+	if in.RTTInflMs <= p.RTTExitMs && in.Loss <= p.LossExit && (!utilOn || in.Util <= p.UtilExit) &&
+		(cu < 0 || cu <= p.ConnExit) {
 		return Clear, "", false
 	}
 	// 进入阈值和退出阈值之间是滞回区间：既不上调也不回切。
@@ -212,15 +239,39 @@ func (c *Controller) Step(in Input) Decision {
 			c.congestedSince = now
 			c.congSum, c.congN = 0, 0
 		}
-		c.congSum += in.ResiMbps
-		c.congN++
+		if cu := c.connUtil(in); cu >= 0 && cu >= c.p.ConnShedAll {
+			// 连接数快到上限了。它是数出来的，不像延迟那样会抖，不需要等“持续一段时间”，
+			// 也等不起：再涨上去新连接就要被丢握手包。弹性类全部让位。
+			d.Cause = "conns"
+			if c.pressure < 1 {
+				if c.probing && now.Sub(c.lastLower) <= c.p.FlapWindow {
+					// 刚回切就顶到上限：回切早了，退避期内不再降到回切之前的水位以下。
+					d.Flap = true
+					c.floor = clamp01(c.pressure + c.p.LowerStep)
+					c.floorUntil = now.Add(c.backoff)
+					c.backoff = minDur(c.backoff*2, c.p.BackoffMax)
+				}
+				c.pressure = 1
+				c.lastRaise = now
+				d.Raised = true
+			}
+			c.probing = false
+			break
+		}
+		if cause != "conns" {
+			c.congSum += in.ResiMbps
+			c.congN++
+		}
 		sustained := now.Sub(c.congestedSince) >= c.p.TripAfter
 		cooled := c.lastRaise.IsZero() || now.Sub(c.lastRaise) >= c.p.RaiseCooldown
 		if !sustained || !cooled {
 			break
 		}
-		// 拥塞期间的平均流量就是主线此刻大致能承载的量，记为容量上限。
-		c.ceiling, c.ceilingAt = c.congSum/float64(c.congN), now
+		// 拥塞期间的平均流量就是主线此刻大致能承载的量，记为容量上限。只因为连接数多而判定的
+		// 拥塞不算：那时带宽并没有用满。
+		if c.congN > 0 {
+			c.ceiling, c.ceilingAt = c.congSum/float64(c.congN), now
+		}
 		c.congSum, c.congN = 0, 0
 		if c.pressure < 1 {
 			step := c.p.RaiseStep
@@ -274,6 +325,10 @@ func (c *Controller) Step(in Input) Decision {
 			d.Blocked = "headroom"
 			break
 		}
+		if !c.connRoomOK(in, next) {
+			d.Blocked = "conns"
+			break
+		}
 		c.pressure = next
 		c.lastLower = now
 		c.probing = true
@@ -302,6 +357,19 @@ func (c *Controller) headroomOK(in Input, next float64) bool {
 		ret = in.ReturnMbps(next)
 	}
 	return in.ResiMbps+ret <= limit*c.p.CeilingMargin
+}
+
+// connRoomOK 判断回切一步之后连接数是否还有余量：现有连接数加上预计回来的连接数，
+// 不能超过“上限 × 进入阈值”的 CeilingMargin 倍，否则回切完马上又要让位。
+func (c *Controller) connRoomOK(in Input, next float64) bool {
+	if c.p.ConnLimit <= 0 {
+		return true
+	}
+	ret := 0
+	if in.ReturnConns != nil {
+		ret = in.ReturnConns(next)
+	}
+	return float64(in.Conns+ret) <= float64(c.p.ConnLimit)*c.p.ConnEnter*c.p.CeilingMargin
 }
 
 func minDur(a, b time.Duration) time.Duration {

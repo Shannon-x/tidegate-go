@@ -61,6 +61,8 @@ type Server struct {
 	sentinels []netip.AddrPort
 	// UDP 丢弃结论的保留时间（纳秒）。
 	dropTTL atomic.Int64
+	// 主线线路的连接数上限（见 conns.go）。
+	conn connLimiter
 
 	// 控制面
 	ctl       *control.Controller
@@ -118,6 +120,7 @@ func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, e
 		log.Warn("主线出口没有绑定网卡，也没有配置 expect_interface：隧道的路由不在时，流量会按本机默认路由出去，程序发现不了。建议写上 expect_interface", "exit", s.resi.Name)
 	}
 	s.SetClassifier(cf)
+	s.initConns()
 	s.sem = make(chan struct{}, cfg.Limits.MaxConns)
 	s.sniffUDP = config.Bool(cfg.Sniff.Enabled, true)
 	s.sniffPorts = make(map[uint16]bool)
@@ -136,6 +139,8 @@ func New(cfg *config.Config, cf *rules.Classifier, log *slog.Logger) (*Server, e
 		FlapWindow: k.FlapWindow.D(), BackoffInitial: k.BackoffInitial.D(),
 		BackoffMax: k.BackoffMax.D(), BackoffReset: k.BackoffReset.D(),
 		CeilingTTL: k.CeilingTTL.D(), CeilingMargin: k.CeilingMargin,
+		ConnLimit: cfg.Connections.Limit, ConnEnter: cfg.Connections.Enter,
+		ConnExit: cfg.Connections.Exit, ConnShedAll: cfg.Connections.ShedAll,
 	})
 
 	var targets []monitor.Target
@@ -198,6 +203,7 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.controlLoop(ctx)
 	go s.janitor(ctx)
 	go s.watchRoutes(ctx)
+	go s.pollPeers(ctx)
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -266,22 +272,34 @@ func (s *Server) handleConn(ctx context.Context, c *net.TCPConn) {
 // route 给出一条新连接应走的出口。
 //
 //	ok=false 表示拒绝；shed=true 表示这是一条弹性流量，因为当前压力被卸载到了备线。
-func (s *Server) route(cl *rules.Class, bucket float64) (ex *exit.Exit, onResi, shed, ok bool) {
+//
+// udp 表示这是一条 UDP 流。连接数上限默认只数 TCP 连接，这时 UDP 流不占名额，也就不因为
+// 连接数而改道；配置了 count_udp 才和 TCP 一样处理。
+func (s *Server) route(cl *rules.Class, bucket float64, udp bool) (ex *exit.Exit, onResi, shed, ok bool, why routeWhy) {
+	limited := !udp || s.conn.countUDP
 	switch cl.Policy {
 	case rules.Reject:
-		return nil, false, false, false
+		return nil, false, false, false, whyNormal
 	case rules.Datacenter:
-		return s.dc, false, false, true
+		return s.dc, false, false, true, whyNormal
 	case rules.Pinned:
 		if (s.down.Load() || s.routeBad[0].Load()) && s.cfg.PinnedWhenDown == "fallback" && !s.cfg.DryRun {
-			return s.dc, false, false, true
+			return s.dc, false, false, true, whyNormal
 		}
-		return s.resi, true, false, true
+		// 连接数顶到上限：只有明确标了 overflow 的固定类才让出主线。
+		if th := s.connThreshold(cl); limited && th > 0 && s.connOver(th) {
+			return s.dc, false, false, true, whyConnOverflow
+		}
+		return s.resi, true, false, true, whyNormal
 	default: // Elastic
 		if bucket < cl.Fraction(s.Pressure()) {
-			return s.resi, true, false, true
+			// 按压力值该走主线，但连接数已经到了 shed_all：不等控制循环把压力值调上去。
+			if th := s.connThreshold(cl); limited && th > 0 && s.connOver(th) {
+				return s.dc, false, true, true, whyConnShed
+			}
+			return s.resi, true, false, true, whyNormal
 		}
-		return s.dc, false, true, true
+		return s.dc, false, true, true, whyNormal
 	}
 }
 
@@ -359,7 +377,7 @@ func (s *Server) handleConnect(ctx context.Context, c *net.TCPConn, dest socks5.
 
 	cl, site := cf.LookupTarget(rules.Target{Domain: domain, IP: dest.IP, Port: dest.Port, Net: rules.TCP})
 	bucket := rules.Bucket(site)
-	ex, onResi, shed, ok := s.route(cl, bucket)
+	ex, onResi, shed, ok, why := s.route(cl, bucket, false)
 	if !ok {
 		s.rejected.Add(1)
 		if !needSniff {
@@ -367,6 +385,27 @@ func (s *Server) handleConnect(ctx context.Context, c *net.TCPConn, dest socks5.
 		}
 		return
 	}
+	// 走主线的连接从拨号开始就占着一个名额，直到它登记进流表（之后由流表计数）。
+	reserved := false
+	release := func() {
+		if reserved {
+			reserved = false
+			s.releaseResi()
+		}
+	}
+	defer release()
+	if onResi {
+		if reserved = s.reserveResi(cl); !reserved {
+			// 几条连接同时到达，最后一个名额刚被别人占掉。
+			ex, onResi = s.dc, false
+			if cl.Policy == rules.Elastic {
+				shed, why = true, whyConnShed
+			} else {
+				why = whyConnOverflow
+			}
+		}
+	}
+	s.noteConn(why)
 	if !needSniff {
 		// 先回复再拨号：客户端可以立刻发出首包，省掉一个往返的等待。
 		if socks5.WriteReply(c, socks5.RepSuccess, netip.AddrPort{}) != nil {
@@ -382,6 +421,7 @@ func (s *Server) handleConnect(ctx context.Context, c *net.TCPConn, dest socks5.
 	if err != nil && onResi && cl.Policy == rules.Elastic && ctx.Err() == nil {
 		// 弹性流量在主线拨号失败时改走备线，固定类不做这个回退。
 		s.fallbacks.Add(1)
+		release()
 		ex, onResi, shed = s.dc, false, true
 		up, err = ex.DialTCP(ctx, dest.Host, dest.IP, dest.Port)
 	}
@@ -407,6 +447,7 @@ func (s *Server) handleConnect(ctx context.Context, c *net.TCPConn, dest socks5.
 	}
 	s.reg.Add(f)
 	defer s.reg.Remove(f)
+	release() // 流表已经把它算进去了
 
 	if len(early) > 0 {
 		if _, err := up.Write(early); err != nil {

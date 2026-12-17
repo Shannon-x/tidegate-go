@@ -8,8 +8,8 @@ name: tidegate
 
 services:
   tidegate:
-    # 标签：0.4.0 这样的版本号、latest（最新的版本）、edge（main 分支最新一次构建）。
-    # 每个标签都同时有 amd64 和 arm64，docker 会自动选本机的；也可以直接指定 0.4.0-amd64、0.4.0-arm64。
+    # 标签：0.5.0 这样的版本号、latest（最新的版本）、edge（main 分支最新一次构建）。
+    # 每个标签都同时有 amd64 和 arm64，docker 会自动选本机的；也可以直接指定 0.5.0-amd64、0.5.0-arm64。
     image: ghcr.io/shannon-x/tidegate-go:latest
     container_name: tidegate
     restart: unless-stopped

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -32,7 +33,7 @@ import (
 	"tidegate/internal/server"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -116,6 +117,10 @@ func cmdRun(args []string) error {
 		if cl.Policy == rules.Elastic {
 			log.Info("class loaded", "name", cl.Name, "policy", cl.Policy.String(), "rules", cl.RuleCount(),
 				"priority", cl.Priority, "shed_start", cl.ShedStart, "shed_end", cl.ShedEnd, "evict", !cl.NoEvict)
+			continue
+		}
+		if cl.Overflow {
+			log.Info("class loaded", "name", cl.Name, "policy", cl.Policy.String(), "rules", cl.RuleCount(), "overflow", true)
 			continue
 		}
 		log.Info("class loaded", "name", cl.Name, "policy", cl.Policy.String(), "rules", cl.RuleCount())
@@ -217,12 +222,16 @@ func cmdCheck(args []string) error {
 				extra += "  不驱逐已有连接"
 			}
 		}
+		if cl.Overflow {
+			extra += "  连接数顶到上限时新连接可走备线"
+		}
 		fmt.Printf("  %-12s %-11s %6d 条规则%s\n", cl.Name, cl.Policy, cl.RuleCount(), extra)
 	}
 	for _, w := range cf.Warnings() {
 		fmt.Println("提示：" + w)
 	}
 	printShedOrder(cf)
+	printConnLimit(cfg, cf)
 	if *skipNet {
 		return nil
 	}
@@ -348,6 +357,43 @@ func printShedOrder(cf *rules.Classifier) {
 		fmt.Printf("  %d. %-12s 压力 %.2f 开始卸载，到 %.2f 全部走备线\n", i+1, cl.Name, cl.ShedStart, cl.ShedEnd)
 	}
 	fmt.Println("  固定类（pinned）不参与，始终走主线。")
+}
+
+// printConnLimit 说明连接数上限的几级阈值各对应多少条连接、到了之后谁让位。
+func printConnLimit(cfg *config.Config, cf *rules.Classifier) {
+	n := cfg.Connections
+	var spill []string
+	for _, cl := range cf.Classes() {
+		if cl.Overflow {
+			spill = append(spill, cl.Name)
+		}
+	}
+	if n.Limit <= 0 {
+		if len(spill) > 0 {
+			fmt.Printf("\n提示：%s 标了 overflow，但没有设置 connections.limit，这一项不会起作用。\n", strings.Join(spill, "、"))
+		}
+		return
+	}
+	at := func(ratio float64) int64 { return server.ConnCount(n.Limit, ratio) }
+	// 回切的条件是“不多于”，所以这一项向下取整。
+	exitAt := int(math.Floor(float64(n.Limit)*n.Exit + 1e-6))
+	what := "只数 TCP 连接"
+	if n.CountUDP {
+		what = "TCP 连接和 UDP 流都算"
+	}
+	fmt.Printf("\n主线的连接数上限 %d 条（%s", n.Limit, what)
+	if len(n.Peers) > 0 {
+		fmt.Printf("；和 %s 上的实例合计", strings.Join(n.Peers, "、"))
+	}
+	fmt.Println("）：")
+	fmt.Printf("  到 %4d 条（%.0f%%）  压力值开始上调，弹性类按上面的顺序依次改走备线\n", at(n.Enter), n.Enter*100)
+	fmt.Printf("  到 %4d 条（%.0f%%）  弹性类的新连接全部改走备线\n", at(n.ShedAll), n.ShedAll*100)
+	if len(spill) > 0 {
+		fmt.Printf("  到 %4d 条（%.0f%%）  %s 的新连接也改走备线\n", at(n.Overflow), n.Overflow*100, strings.Join(spill, "、"))
+	} else {
+		fmt.Printf("  到 %4d 条（%.0f%%）  没有哪个固定类标了 overflow，固定类始终走主线\n", at(n.Overflow), n.Overflow*100)
+	}
+	fmt.Printf("  降到 %4d 条（%.0f%%）或更少才开始回切。没有标 overflow 的固定类不受影响。\n", exitAt, n.Exit*100)
 }
 
 // egressIP 经指定出口访问 url，从返回内容里取出口 IP。

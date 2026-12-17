@@ -64,12 +64,13 @@ type Config struct {
 	// 目标是本机、内网、链路本地等地址时：reject 拒绝（默认），allow 放行。
 	PrivateTargets string `yaml:"private_targets"`
 
-	Sniff   Sniff   `yaml:"sniff"`
-	UDP     UDP     `yaml:"udp"`
-	Probe   Probe   `yaml:"probe"`
-	Control Control `yaml:"control"`
-	Evict   Evict   `yaml:"evict"`
-	Limits  Limits  `yaml:"limits"`
+	Sniff       Sniff       `yaml:"sniff"`
+	UDP         UDP         `yaml:"udp"`
+	Probe       Probe       `yaml:"probe"`
+	Control     Control     `yaml:"control"`
+	Connections Connections `yaml:"connections"`
+	Evict       Evict       `yaml:"evict"`
+	Limits      Limits      `yaml:"limits"`
 }
 
 type GeoData struct {
@@ -126,9 +127,12 @@ type Class struct {
 	Shed     []float64 `yaml:"shed"`
 	// 压力升高时是否断开这一类里已经建立、按新压力值该走备线的大流量连接（默认 true）。
 	// 设为 false 时只有新连接改走备线，已有连接不受打扰。
-	Evict *bool    `yaml:"evict"`
-	Lists []string `yaml:"lists"`
-	Rules []string `yaml:"rules"`
+	Evict *bool `yaml:"evict"`
+	// 只对固定类有意义：主线的同时连接数顶到 connections.overflow 时，这一类的新连接
+	// 允许改走备线。不写（false）就是无论如何都走主线。
+	Overflow bool     `yaml:"overflow"`
+	Lists    []string `yaml:"lists"`
+	Rules    []string `yaml:"rules"`
 
 	// ShedAuto 表示 shed 是按 priority 自动分配的（不是配置里写的）。
 	ShedAuto bool `yaml:"-"`
@@ -184,6 +188,32 @@ type Control struct {
 
 	CeilingTTL    Duration `yaml:"ceiling_ttl"`
 	CeilingMargin float64  `yaml:"ceiling_margin"`
+}
+
+// Connections 描述主线线路对同时连接数的限制。有些线路按整台机器限制连接条数：超过之后
+// 新连接的握手包被丢弃，要等重传才能连上。limit 为 0 表示没有这种限制，整段不生效。
+//
+// 四个比例都是“当前连接数 ÷ limit”，从低到高依次是：
+//
+//	exit      降到它以下才算畅通，压力值才开始回落
+//	enter     升到它以上算拥塞，压力值按步上调，弹性类按优先级依次让位
+//	shed_all  升到它以上，弹性类的新连接一律走备线，压力值直接升到 1
+//	overflow  升到它以上，标了 overflow: true 的固定类的新连接也走备线
+//
+// 没有标 overflow 的固定类任何时候都走主线，overflow 到 1 之间的名额就是留给它们的。
+type Connections struct {
+	Limit    int     `yaml:"limit"`
+	Enter    float64 `yaml:"enter"`
+	Exit     float64 `yaml:"exit"`
+	ShedAll  float64 `yaml:"shed_all"`
+	Overflow float64 `yaml:"overflow"`
+	// 连接数里是否算上 UDP 流。默认只数 TCP 连接。
+	CountUDP bool `yaml:"count_udp"`
+	// 同一台主线机器上的其他实例的管理接口地址（host:port）。上限是按机器算的，
+	// 几条线各跑一个实例时，每个实例把大家的连接数加在一起和 limit 比。
+	Peers []string `yaml:"peers"`
+	// 访问 peers 时用的令牌；不写就用自己的 admin_token。
+	PeerToken string `yaml:"peer_token"`
 }
 
 type Evict struct {
@@ -341,6 +371,12 @@ func (c *Config) ApplyDefaults() {
 	def(&k.BackoffReset, 30*time.Minute)
 	def(&k.CeilingTTL, 10*time.Minute)
 	deff(&k.CeilingMargin, 0.9)
+
+	n := &c.Connections
+	deff(&n.Enter, 0.80)
+	deff(&n.Exit, 0.65)
+	deff(&n.ShedAll, 0.90)
+	deff(&n.Overflow, 0.95)
 
 	if c.Evict.Enabled == nil {
 		c.Evict.Enabled = boolPtr(true)
@@ -505,6 +541,9 @@ func (c *Config) Validate() error {
 		default:
 			bad("class %q 的 policy %q 无效（可选 pinned / elastic / datacenter / reject）", cl.Name, cl.Policy)
 		}
+		if cl.Overflow && cl.Policy != PolicyPinned {
+			bad("class %q 的 overflow 只对固定类（policy: pinned）有意义：弹性类本来就会在连接数升高时让位", cl.Name)
+		}
 		if !isDefault && len(cl.Lists) == 0 && len(cl.Rules) == 0 {
 			bad("class %q 没有任何规则（lists 和 rules 都为空）", cl.Name)
 		}
@@ -549,6 +588,28 @@ func (c *Config) Validate() error {
 	}
 	if k.CeilingMargin <= 0 || k.CeilingMargin > 1 {
 		bad("control.ceiling_margin 需要在 (0, 1] 之间")
+	}
+
+	n := c.Connections
+	if n.Limit < 0 {
+		bad("connections.limit 不能为负数")
+	}
+	if !(n.Exit > 0 && n.Exit < n.Enter && n.Enter <= n.ShedAll && n.ShedAll <= n.Overflow && n.Overflow <= 1) {
+		bad("connections 的四个比例需要满足 0 < exit < enter <= shed_all <= overflow <= 1（现在是 %g、%g、%g、%g）",
+			n.Exit, n.Enter, n.ShedAll, n.Overflow)
+	}
+	for _, peer := range n.Peers {
+		if host, port, err := net.SplitHostPort(peer); err != nil || host == "" || port == "" {
+			bad("connections.peers 里的 %q 需要写成 host:port", peer)
+		} else if peer == c.Admin {
+			bad("connections.peers 里的 %q 是这个实例自己的管理接口，只需要写其他实例", peer)
+		}
+	}
+	if len(n.Peers) > 0 && n.Limit == 0 {
+		bad("connections.peers 只在设置了 connections.limit 时有意义")
+	}
+	if t := n.PeerToken; t != "" && strings.ContainsAny(t, " \t\r\n") {
+		bad("connections.peer_token 不能包含空白")
 	}
 	return errors.Join(errs...)
 }

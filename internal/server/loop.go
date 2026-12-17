@@ -18,7 +18,7 @@ import (
 // Event 是一次值得记录的控制动作，保留最近若干条供状态页查看。
 type Event struct {
 	Time   time.Time `json:"time"`
-	Kind   string    `json:"kind"` // raise / lower / down / up / evict / override / route-bad / route-ok
+	Kind   string    `json:"kind"` // raise / lower / down / up / evict / override / route-bad / route-ok / conn-level
 	From   float64   `json:"from"`
 	To     float64   `json:"to"`
 	Cause  string    `json:"cause,omitempty"`
@@ -68,6 +68,7 @@ type Status struct {
 	Controller         control.State `json:"controller"`
 	Classes            []ClassStatus `json:"classes"`
 	Routes             []RouteStatus `json:"routes"`
+	Conns              ConnStatus    `json:"conns"`
 	Counters           Counters      `json:"counters"`
 }
 
@@ -86,6 +87,10 @@ type Counters struct {
 	// 因为出现了该走主线的新会话而改到主线的次数。
 	RouteRefused int64 `json:"route_refused"`
 	UDPReroutes  int64 `json:"udp_reroutes"`
+	// ConnShed 是因为连接数到了 shed_all 而改走备线的弹性连接数；ConnOverflow 是因为
+	// 连接数到了 overflow 而改走备线的固定类连接数。
+	ConnShed     int64 `json:"conn_shed"`
+	ConnOverflow int64 `json:"conn_overflow"`
 }
 
 func (s *Server) addEvent(e Event) {
@@ -106,6 +111,7 @@ func (s *Server) Snapshot() Status {
 	s.mu.Unlock()
 	st.ActiveFlows = s.reg.Count()
 	st.Counters = s.counters()
+	st.Conns = s.connStatus()
 	return st
 }
 
@@ -117,6 +123,8 @@ func (s *Server) counters() Counters {
 		Evicted: s.evicted.Load(), QUICDrops: s.quicDrops.Load(),
 		RouteRefused: s.resi.RouteRefused.Load() + s.dc.RouteRefused.Load(),
 		UDPReroutes:  s.reroutes.Load(),
+		ConnShed:     s.conn.shed.Load(),
+		ConnOverflow: s.conn.overflowed.Load(),
 	}
 }
 
@@ -187,10 +195,14 @@ func (s *Server) tick(ctx context.Context, now time.Time) {
 	if cfg.Control.CapacityMbps > 0 {
 		util = resiMbps / cfg.Control.CapacityMbps
 	}
+	conns := s.totalConns()
+	s.noteConnLevel(now, conns)
 	d := s.ctl.Step(control.Input{
 		Now: now, Valid: ps.Valid, Down: ps.Down,
 		RTTInflMs: ps.InflMs, Loss: ps.Loss, Util: util, ResiMbps: resiMbps,
-		ReturnMbps: func(to float64) float64 { return float64(s.reg.ReturnBps(to)) / 1e6 },
+		ReturnMbps:  func(to float64) float64 { return float64(s.reg.ReturnBps(to)) / 1e6 },
+		Conns:       int(conns),
+		ReturnConns: func(to float64) int { return s.reg.ReturnConns(to, s.conn.countUDP) },
 	})
 
 	wasDown := s.down.Swap(d.Verdict == control.Down)
@@ -234,11 +246,13 @@ func (s *Server) tick(ctx context.Context, now time.Time) {
 			"from", round2(d.Prev), "to", round2(d.Pressure), "cause", d.Cause, "flap", d.Flap,
 			"rtt_ms", round1(ps.RTTMs), "baseline_ms", round1(ps.BaselineMs), "infl_ms", round1(ps.InflMs),
 			"loss", round2(ps.Loss), "resi_mbps", round1(resiMbps), "dc_mbps", round1(dcMbps),
-			"dry_run", cfg.DryRun)
+			"conns", conns, "dry_run", cfg.DryRun)
 	}
 
 	// 驱逐：压力刚上调，或者拥塞仍在持续时，把按当前压力值不该留在主线的大流量连接迁走。
-	if config.Bool(cfg.Evict.Enabled, true) && effective > 0 &&
+	// 只因为连接数多而上调时不驱逐：那时带宽没有用满，断开几条大流量连接腾不出多少名额，
+	// 连接数上限只决定新连接的去向。
+	if config.Bool(cfg.Evict.Enabled, true) && effective > 0 && d.Cause != "conns" &&
 		(effective > prevEffective || d.Verdict == control.Congested || d.Verdict == control.Down) {
 		n, bps := s.reg.Evict(effective, int64(cfg.Evict.MinRateMbps*1e6), cfg.Evict.MinAge.D(), cfg.Evict.MaxPerStep, now)
 		if n > 0 {
